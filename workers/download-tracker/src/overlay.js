@@ -36,6 +36,8 @@ export const INJECT_NOTE =
 
 export const VERSION = "0.3.1";
 export const MAX_SIDE = 256;
+// Same pixel budget as spectrallock.engine.MAX_IMAGE_PIXELS. Checked from IHDR before inflate.
+export const MAX_IMAGE_PIXELS = 40000000;
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -628,24 +630,37 @@ function paeth(a, b, c) {
   return c;
 }
 
+function overPixelCap(w, h) {
+  if (!Number.isFinite(w) || !Number.isFinite(h)) return true;
+  if (w <= 0 || h <= 0) return true;
+  if (w > MAX_IMAGE_PIXELS || h > MAX_IMAGE_PIXELS) return true;
+  return w * h > MAX_IMAGE_PIXELS;
+}
+
 export async function decodePng(bytes) {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   for (let i = 0; i < 8; i++) if (bytes[i] !== sig[i]) throw new Error("not a PNG");
   let off = 8;
   let w = 0, h = 0, depth = 0, ctype = 0, interlace = 0;
+  let sawHeader = false;
   const idats = [];
   while (off + 8 <= bytes.length) {
     const len = (bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3];
     const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
     const data = bytes.subarray(off + 8, off + 8 + len);
     if (type === "IHDR") {
-      w = (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
-      h = (data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7];
+      // >>> 0 keeps widths at or above 2^31 from becoming negative before the cap check.
+      w = ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) >>> 0;
+      h = ((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) >>> 0;
       depth = data[8]; ctype = data[9]; interlace = data[12];
+      sawHeader = true;
     } else if (type === "IDAT") {
       idats.push(data);
     } else if (type === "IEND") break;
     off += 12 + len;
+  }
+  if (sawHeader && overPixelCap(w, h)) {
+    throw new Error("That picture is too big to open safely.");
   }
   if (depth !== 8 || interlace !== 0) throw new Error("PNG must be 8-bit non-interlaced");
   if (![0, 2, 4, 6].includes(ctype)) throw new Error("PNG color type not supported (need gray/RGB)");

@@ -159,6 +159,7 @@ INBAND_VAL_MIN = 0.08
 EPS = 1e-6
 PLAIN_NOT_IMAGE = "That file is not a picture. Use a PNG or JPEG photo."
 MAX_IMAGE_PIXELS = 40_000_000
+_TOO_BIG = "That picture is too big to open safely."
 ALLOWED_FORMATS = frozenset({"PNG", "JPEG"})
 
 ROSETTA_WEIGHTS = {"zero": 0.40, "tazel": 0.35, "vyrn": 0.25}
@@ -295,41 +296,75 @@ def write_sidecar(png_path: str, payload: dict) -> str:
     return dest
 
 
+def _over_pixel_cap(width: int, height: int) -> bool:
+    """True when a header's raster would exceed MAX_IMAGE_PIXELS."""
+    if width <= 0 or height <= 0:
+        return True
+    if width > MAX_IMAGE_PIXELS or height > MAX_IMAGE_PIXELS:
+        return True
+    return width * height > MAX_IMAGE_PIXELS
+
+
+def _refuse_oversized_header(img: Image.Image) -> None:
+    """Refuse from PNG IHDR / JPEG SOF dimensions before pixel decode.
+
+    Image.open reads the container header. Image.load allocates the raster.
+    """
+    width, height = img.size
+    if _over_pixel_cap(width, height):
+        raise ValueError(_TOO_BIG)
+    fmt = (img.format or "").upper()
+    if fmt not in ALLOWED_FORMATS:
+        raise ValueError(PLAIN_NOT_IMAGE)
+
+
 def _open_rgb_image(img: Image.Image) -> np.ndarray:
     fmt = (img.format or "").upper()
     if fmt not in ALLOWED_FORMATS:
         raise ValueError(PLAIN_NOT_IMAGE)
     width, height = img.size
-    if width <= 0 or height <= 0 or (width * height) > MAX_IMAGE_PIXELS:
-        raise ValueError("That picture is too big to open safely.")
+    if _over_pixel_cap(width, height):
+        raise ValueError(_TOO_BIG)
     if img.mode != "RGB":
         img = img.convert("RGB")
     return finite01(np.asarray(img, dtype=np.float32) / 255.0)
 
 
-def load_rgb(path: str) -> np.ndarray:
+def _load_budgeted_rgb(source, *, label: str, nbytes: int | None = None) -> tuple[np.ndarray, str]:
     try:
-        img = Image.open(path)
-        img.load()
+        img = Image.open(source)
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        debug(f"{label} header over pixel cap type={type(exc).__name__}")
+        raise ValueError(_TOO_BIG) from exc
     except Exception as exc:  # noqa: BLE001
-        debug(f"load_rgb failed type={type(exc).__name__}")
+        suffix = f" nbytes={nbytes}" if nbytes is not None else ""
+        debug(f"{label} failed type={type(exc).__name__}{suffix}")
         raise ValueError(PLAIN_NOT_IMAGE) from exc
-    rgb = _open_rgb_image(img)
-    debug(f"load_rgb format={(img.format or '').upper()} size={rgb.shape[1]}x{rgb.shape[0]}")
+
+    with img:
+        _refuse_oversized_header(img)
+        try:
+            img.load()
+        except Exception as exc:  # noqa: BLE001
+            suffix = f" nbytes={nbytes}" if nbytes is not None else ""
+            debug(f"{label} failed type={type(exc).__name__}{suffix}")
+            raise ValueError(PLAIN_NOT_IMAGE) from exc
+        rgb = _open_rgb_image(img)
+        fmt = (img.format or "").upper()
+    return rgb, fmt
+
+
+def load_rgb(path: str) -> np.ndarray:
+    rgb, fmt = _load_budgeted_rgb(path, label="load_rgb")
+    debug(f"load_rgb format={fmt} size={rgb.shape[1]}x{rgb.shape[0]}")
     return rgb
 
 
 def load_rgb_bytes(raw: bytes) -> np.ndarray:
     if not raw:
         raise ValueError("No picture in the upload.")
-    try:
-        img = Image.open(io.BytesIO(raw))
-        img.load()
-    except Exception as exc:  # noqa: BLE001
-        debug(f"load_rgb_bytes failed type={type(exc).__name__} nbytes={len(raw)}")
-        raise ValueError(PLAIN_NOT_IMAGE) from exc
-    rgb = _open_rgb_image(img)
-    debug(f"load_rgb_bytes format={(img.format or '').upper()} size={rgb.shape[1]}x{rgb.shape[0]} nbytes={len(raw)}")
+    rgb, fmt = _load_budgeted_rgb(io.BytesIO(raw), label="load_rgb_bytes", nbytes=len(raw))
+    debug(f"load_rgb_bytes format={fmt} size={rgb.shape[1]}x{rgb.shape[0]} nbytes={len(raw)}")
     return rgb
 
 
