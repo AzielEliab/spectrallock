@@ -30,6 +30,7 @@ from spectrallock.debug import debug
 from spectrallock.engine import (
     INJECT_NOTE,
     LIMITATION,
+    _over_pixel_cap,
     equalize,
     finite01,
     gate_gray,
@@ -746,14 +747,28 @@ def twin_residual(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:
 
 
 def _load_any_rgb(raw: bytes) -> np.ndarray | None:
+    """Load a raster, or return None. Header dimensions are checked before decode."""
+    if not raw:
+        return None
     try:
         img = Image.open(io.BytesIO(raw))
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        width, height = img.size
+        if _over_pixel_cap(int(width), int(height)):
+            return None
         img.load()
         if img.mode != "RGB":
             img = img.convert("RGB")
         return finite01(np.asarray(img, dtype=np.float32) / 255.0)
     except Exception:  # noqa: BLE001
         return None
+    finally:
+        try:
+            img.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _cite_names(query: str, haystacks: list[tuple[str, str]]) -> list[dict[str, Any]]:

@@ -655,40 +655,58 @@ def scan_image(data: bytes, *, filename: str, kind: str) -> dict[str, Any]:
         from PIL import Image, ImageSequence
         from PIL.ExifTags import TAGS
 
+        from spectrallock.engine import _over_pixel_cap
+
         img = Image.open(io.BytesIO(data))
-        hits.append(_item(
-            kind="image-dims",
-            preview=f"{img.size[0]}x{img.size[1]} {img.format}",
-            path=filename,
-            extra={"width": img.size[0], "height": img.size[1], "format": img.format, "mode": img.mode},
-        ))
-        exif = getattr(img, "getexif", lambda: None)()
-        if exif:
-            for tag, val in exif.items():
-                name = TAGS.get(tag, str(tag))
-                if name == "JPEGInterchangeFormat" or "Thumbnail" in str(name):
-                    thumbs.append(_item(kind="exif-thumbnail-offset", preview=str(name), path=filename, state="present_thumbnail"))
-                metadata.append(_item(kind="exif", preview=f"{name}={val}", path=filename, state="present_metadata"))
-        n_frames = getattr(img, "n_frames", 1)
-        if n_frames and n_frames > 1:
-            hits.append(_item(kind="extra-frames", preview=str(n_frames), path=filename, state="present_embedded"))
-            for i, frame in enumerate(ImageSequence.Iterator(img)):
-                if i == 0:
-                    continue
-                thumbs.append(_item(
-                    kind="extra-page",
-                    preview=f"frame {i} {frame.size}",
+        try:
+            width, height = int(img.size[0]), int(img.size[1])
+            fmt = img.format
+            extra = {"width": width, "height": height, "format": fmt, "mode": img.mode}
+            if _over_pixel_cap(width, height):
+                # Header only. Do not walk frames or EXIF; those can decode the raster.
+                extra["decoded"] = False
+                hits.append(_item(
+                    kind="image-dims",
+                    preview=f"{width}x{height} {fmt} header over pixel cap; raster not decoded",
                     path=filename,
-                    state="present_thumbnail",
-                    extra={"width": frame.size[0], "height": frame.size[1], "index": i},
+                    extra=extra,
                 ))
-                if i > 8:
-                    break
-        info = getattr(img, "info", {}) or {}
-        for key, val in info.items():
-            metadata.append(_item(kind="pillow-info", preview=f"{key}={val}", path=filename, state="present_metadata"))
-            if key.lower() in {"exif", "xmp", "icc_profile", "comment"}:
-                hits.append(_item(kind="image-ancillary", preview=str(key), path=filename, state="present_metadata"))
+            else:
+                hits.append(_item(
+                    kind="image-dims",
+                    preview=f"{width}x{height} {fmt}",
+                    path=filename,
+                    extra=extra,
+                ))
+                exif = getattr(img, "getexif", lambda: None)()
+                if exif:
+                    for tag, val in exif.items():
+                        name = TAGS.get(tag, str(tag))
+                        if name == "JPEGInterchangeFormat" or "Thumbnail" in str(name):
+                            thumbs.append(_item(kind="exif-thumbnail-offset", preview=str(name), path=filename, state="present_thumbnail"))
+                        metadata.append(_item(kind="exif", preview=f"{name}={val}", path=filename, state="present_metadata"))
+                n_frames = getattr(img, "n_frames", 1)
+                if n_frames and n_frames > 1:
+                    hits.append(_item(kind="extra-frames", preview=str(n_frames), path=filename, state="present_embedded"))
+                    for i, frame in enumerate(ImageSequence.Iterator(img)):
+                        if i == 0:
+                            continue
+                        thumbs.append(_item(
+                            kind="extra-page",
+                            preview=f"frame {i} {frame.size}",
+                            path=filename,
+                            state="present_thumbnail",
+                            extra={"width": frame.size[0], "height": frame.size[1], "index": i},
+                        ))
+                        if i > 8:
+                            break
+                info = getattr(img, "info", {}) or {}
+                for key, val in info.items():
+                    metadata.append(_item(kind="pillow-info", preview=f"{key}={val}", path=filename, state="present_metadata"))
+                    if key.lower() in {"exif", "xmp", "icc_profile", "comment"}:
+                        hits.append(_item(kind="image-ancillary", preview=str(key), path=filename, state="present_metadata"))
+        finally:
+            img.close()
     except Exception:
         hits.append(_item(kind="image-undecoded", preview=kind, path=filename))
     if kind == "jpeg":

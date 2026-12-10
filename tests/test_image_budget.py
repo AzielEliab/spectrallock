@@ -8,13 +8,20 @@ be refused before that allocation.
 from __future__ import annotations
 
 import io
+import json
+import shutil
 import struct
+import subprocess
 import zlib
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
 from spectrallock.engine import MAX_IMAGE_PIXELS, load_rgb, load_rgb_bytes
+
+ROOT = Path(__file__).resolve().parents[1]
+OVERLAY = ROOT / "workers" / "download-tracker" / "src" / "overlay.js"
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -35,7 +42,14 @@ def _png_header(width: int, height: int) -> bytes:
 
 
 def _jpeg_header(width: int, height: int) -> bytes:
-    """JPEG whose SOF0 declares width×height and which has no scan."""
+    """JPEG with SOF0 dimensions and an SOS marker, and no scan payload.
+
+    Pillow identifies the file as JPEG only after SOS. The scan is empty, so
+    a full decode allocates width×height and then fails. The header check
+    must refuse before that allocation.
+    """
+    if not (1 <= width <= 65535 and 1 <= height <= 65535):
+        raise ValueError("JPEG SOF dimensions are 16-bit")
     sof = bytes(
         [
             0xFF,
@@ -59,7 +73,25 @@ def _jpeg_header(width: int, height: int) -> bytes:
             0x00,
         ]
     )
-    return b"\xFF\xD8" + sof + b"\xFF\xD9"
+    sos = bytes(
+        [
+            0xFF,
+            0xDA,
+            0x00,
+            0x0C,
+            0x03,
+            0x01,
+            0x00,
+            0x02,
+            0x00,
+            0x03,
+            0x00,
+            0x00,
+            0x3F,
+            0x00,
+        ]
+    )
+    return b"\xFF\xD8" + sof + sos + b"\xFF\xD9"
 
 
 def _tiny_png(size: tuple[int, int] = (2, 2)) -> bytes:
@@ -172,3 +204,75 @@ def test_small_jpeg_and_empty_and_garbage_unchanged() -> None:
         load_rgb_bytes(b"")
     with pytest.raises(ValueError, match="not a picture"):
         load_rgb_bytes(b"this is not a picture")
+
+
+def test_jpeg_fixture_is_identified_before_decode() -> None:
+    """The fixture must be a JPEG Pillow will open. SOS is what makes it one."""
+    raw = _jpeg_header(8000, 8000)
+    assert b"\xff\xda" in raw
+    img = Image.open(io.BytesIO(raw))
+    try:
+        assert img.format == "JPEG"
+        assert img.size == (8000, 8000)
+        assert img.tile, "SOS must register a decode tile"
+    finally:
+        img.close()
+
+
+def test_unredact_refuses_oversized_header_before_decode(monkeypatch) -> None:
+    from spectrallock.unredact import _load_any_rgb
+
+    guard = _PixelAllocations(monkeypatch, MAX_IMAGE_PIXELS)
+    raw = _jpeg_header(8000, 8000)
+    assert _load_any_rgb(raw) is None
+    assert guard.calls == []
+
+    buf = io.BytesIO()
+    Image.new("P", (4, 4), 1).save(buf, format="GIF")
+    rgb = _load_any_rgb(buf.getvalue())
+    assert rgb is not None and rgb.shape == (4, 4, 3)
+
+
+def test_scan_image_cites_header_without_decoding(monkeypatch) -> None:
+    from spectrallock.recover.scan import scan_image
+
+    guard = _PixelAllocations(monkeypatch, MAX_IMAGE_PIXELS)
+    raw = _png_header(8000, 8000)
+    out = scan_image(raw, filename="bomb.png", kind="png")
+    dims = [hit for hit in out["hits"] if hit["kind"] == "image-dims"]
+    assert len(dims) == 1
+    assert dims[0]["width"] == 8000 and dims[0]["height"] == 8000
+    assert dims[0]["decoded"] is False
+    assert guard.calls == []
+
+    small = scan_image(_tiny_png(), filename="tiny.png", kind="png")
+    small_dims = [hit for hit in small["hits"] if hit["kind"] == "image-dims"]
+    assert small_dims and small_dims[0]["width"] == 2
+    assert "decoded" not in small_dims[0]
+
+
+def test_worker_decode_png_refuses_header_before_inflate() -> None:
+    node = shutil.which("node")
+    assert node, "node is required to execute overlay decodePng"
+    bomb = list(_png_header(8000, 8000))
+    small = list(_tiny_png())
+    script = f"""
+import {{ decodePng, MAX_IMAGE_PIXELS }} from {json.dumps(str(OVERLAY))};
+if (MAX_IMAGE_PIXELS !== 40000000) throw new Error("cap " + MAX_IMAGE_PIXELS);
+const bomb = Uint8Array.from({json.dumps(bomb)});
+const small = Uint8Array.from({json.dumps(small)});
+let message = "";
+try {{
+  await decodePng(bomb);
+}} catch (err) {{
+  message = String(err && err.message || err);
+}}
+if (!message.includes("too big")) throw new Error("expected too big, got " + message);
+const ok = await decodePng(small);
+if (ok.w !== 2 || ok.h !== 2) throw new Error("small " + ok.w + "x" + ok.h);
+process.stdout.write(JSON.stringify({{ ok: true, pixels: ok.w * ok.h }}));
+"""
+    raw = subprocess.check_output([node, "--input-type=module", "-e", script], text=True)
+    body = json.loads(raw)
+    assert body["ok"] is True
+    assert body["pixels"] == 4
