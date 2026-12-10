@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
 import io
 import json
@@ -21,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from xml.etree import ElementTree as ET
 
-from spectrallock.engine import InflateCapExceeded, inflate_capped
+from spectrallock.engine import InflateCapExceeded, gzip_decompress_capped, inflate_capped
 from spectrallock.recover.detect import (
     FORMAT_MATRIX,
     OLE_MAGIC,
@@ -901,7 +900,15 @@ def scan_archive(data: bytes, *, filename: str, kind: str, depth: int = 0) -> di
         return {"hits": [_item(kind="limit", preview="nest", path=filename)], "embeds": [], "secrets": [], "limit": True}
     if kind == "gz":
         try:
-            inner = gzip.decompress(data)
+            inner = gzip_decompress_capped(data)
+        except InflateCapExceeded:
+            return {
+                "hits": [_item(kind="gzip-capped", preview="gzip output over the inflate cap", path=filename)],
+                "embeds": [],
+                "secrets": [],
+                "limit": True,
+                "inflate_capped": True,
+            }
         except OSError:
             return {"hits": [], "embeds": [], "secrets": [], "corrupt": True}
         inner_det = detect_bytes(inner, filename=filename.removesuffix(".gz"))

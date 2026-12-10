@@ -37,8 +37,9 @@ export const INJECT_NOTE =
 export const VERSION = "0.3.1";
 export const MAX_SIDE = 256;
 // Same pixel budget as spectrallock.engine.MAX_IMAGE_PIXELS. Checked from IHDR before inflate.
-export const MAX_IMAGE_PIXELS = 40000000;
+export const MAX_IMAGE_PIXELS = 2000000;
 export const MAX_IMAGE_SIDE = 16384;
+export const MAX_INFLATE_BYTES = 16 * 1024 * 1024;
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -605,10 +606,10 @@ function chunk(type, data) {
   return concat([u32be(data.length), t, data, u32be(crc)]);
 }
 
-async function inflate(u8, maxOut) {
+async function inflate(u8, maxOut, format = "deflate") {
   // Read while writing. Waiting for write() to finish before reading the
   // output deadlocks once the decompressed bytes fill the pipe.
-  const ds = new DecompressionStream("deflate");
+  const ds = new DecompressionStream(format);
   const reader = ds.readable.getReader();
   const writer = ds.writable.getWriter();
   const chunks = [];
@@ -1600,15 +1601,14 @@ export async function unredactFromB64(b64, extras = {}) {
   return base;
 }
 
-async function inflateBytes(u8) {
+export async function inflateBytes(u8) {
   if (typeof DecompressionStream !== "function") return null;
   for (const enc of ["deflate", "deflate-raw"]) {
     try {
-      const ds = new DecompressionStream(enc);
-      const ab = await new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer();
-      return new Uint8Array(ab);
-    } catch {
-      /* try next */
+      return await inflate(u8, MAX_INFLATE_BYTES, enc);
+    } catch (err) {
+      const message = String(err && err.message || err);
+      if (message.includes("too big")) throw err;
     }
   }
   return null;
