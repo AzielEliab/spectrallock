@@ -15,13 +15,13 @@ import struct
 import tarfile
 import tempfile
 import zipfile
-import zlib
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from typing import Any, Iterable
 from xml.etree import ElementTree as ET
 
+from spectrallock.engine import InflateCapExceeded, inflate_capped
 from spectrallock.recover.detect import (
     FORMAT_MATRIX,
     OLE_MAGIC,
@@ -628,19 +628,27 @@ def scan_image(data: bytes, *, filename: str, kind: str) -> dict[str, Any]:
     if kind == "png":
         for ctype, off, payload in _png_chunks(data):
             if ctype in {"tEXt", "iTXt", "zTXt"}:
+                capped = False
                 if ctype == "zTXt":
                     nul = payload.find(b"\x00")
                     label = payload[:nul].decode("latin-1", errors="replace") if nul >= 0 else "zTXt"
                     rest = payload[nul + 2 :] if nul >= 0 else payload
                     try:
-                        text = zlib.decompress(rest).decode("latin-1", errors="replace")
-                    except Exception:
-                        text = rest.decode("latin-1", errors="replace")
+                        inflated = inflate_capped(rest)
+                    except InflateCapExceeded:
+                        capped = True
+                        text = "<zlib output over the inflate cap>"
+                    else:
+                        if inflated is None:
+                            text = rest.decode("latin-1", errors="replace")
+                        else:
+                            text = inflated.decode("latin-1", errors="replace")
                 else:
                     parts = payload.split(b"\x00", 1)
                     label = parts[0].decode("latin-1", errors="replace")
                     text = parts[1].decode("utf-8", errors="replace") if len(parts) > 1 else ""
-                metadata.append(_item(kind=f"png-{ctype}", preview=f"{label}={text}", path=filename, offset=off, state="present_metadata"))
+                extra = {"inflate_capped": True} if capped else None
+                metadata.append(_item(kind=f"png-{ctype}", preview=f"{label}={text}", path=filename, offset=off, state="present_metadata", extra=extra))
             elif ctype in {"eXIf", "iCCP", "tIME", "pHYs"}:
                 metadata.append(_item(kind=f"png-{ctype}", preview=ctype, path=filename, offset=off, state="present_metadata"))
         iend = data.find(b"IEND")

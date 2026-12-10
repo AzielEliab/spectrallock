@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import zlib
 from dataclasses import dataclass
 from typing import Callable
 
@@ -159,8 +160,18 @@ INBAND_VAL_MIN = 0.08
 EPS = 1e-6
 PLAIN_NOT_IMAGE = "That file is not a picture. Use a PNG or JPEG photo."
 MAX_IMAGE_PIXELS = 40_000_000
+MAX_IMAGE_SIDE = 16_384
+# PDF Flate and PNG zTXt stop after this many output bytes.
+MAX_INFLATE_BYTES = 16 * 1024 * 1024
 _TOO_BIG = "That picture is too big to open safely."
 ALLOWED_FORMATS = frozenset({"PNG", "JPEG"})
+IMAGE_MEMORY_NOTE = (
+    "Each side is at most 16,384 pixels. The pixel budget is 40,000,000. "
+    "A 1 by 40,000,000 picture is refused because one side is over that limit. "
+    "A picture that fills the pixel budget is still decoded in full. "
+    "Pillow's raster is about 4 bytes per pixel and the float32 RGB copy is 12 bytes per pixel, "
+    "so a full-budget picture can use on the order of a gigabyte of memory."
+)
 
 ROSETTA_WEIGHTS = {"zero": 0.40, "tazel": 0.35, "vyrn": 0.25}
 ZEN_WEIGHTS = {"zero": 0.25, "tazel": 0.25, "uv": 0.25, "vyrn": 0.25}
@@ -296,9 +307,44 @@ def write_sidecar(png_path: str, payload: dict) -> str:
     return dest
 
 
+class InflateCapExceeded(Exception):
+    """zlib output would pass MAX_INFLATE_BYTES."""
+
+
+def inflate_capped(data: bytes, *, max_bytes: int | None = None) -> bytes | None:
+    """Inflate zlib, raw deflate, or gzip. None if none of those fit.
+
+    Raises InflateCapExceeded when a wrapper produces more than the cap.
+    Output never grows past the cap plus one probe byte.
+    """
+    limit = MAX_INFLATE_BYTES if max_bytes is None else int(max_bytes)
+    if limit < 0:
+        raise InflateCapExceeded("inflate cap is negative")
+    exceeded = False
+    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS, zlib.MAX_WBITS | 16):
+        dec = zlib.decompressobj(wbits)
+        try:
+            out = dec.decompress(data, limit + 1)
+        except zlib.error:
+            continue
+        if len(out) > limit or dec.unconsumed_tail:
+            exceeded = True
+            break
+        if dec.eof:
+            return out
+    if exceeded:
+        raise InflateCapExceeded("inflate output exceeds the cap")
+    return None
+
+
 def _over_pixel_cap(width: int, height: int) -> bool:
-    """True when a header's raster would exceed MAX_IMAGE_PIXELS."""
+    """True when a header's raster would exceed the pixel or side budget.
+
+    See IMAGE_MEMORY_NOTE. A picture inside the budget is still fully decoded.
+    """
     if width <= 0 or height <= 0:
+        return True
+    if width > MAX_IMAGE_SIDE or height > MAX_IMAGE_SIDE:
         return True
     if width > MAX_IMAGE_PIXELS or height > MAX_IMAGE_PIXELS:
         return True
