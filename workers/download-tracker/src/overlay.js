@@ -37,7 +37,9 @@ export const INJECT_NOTE =
 export const VERSION = "0.3.1";
 export const MAX_SIDE = 256;
 // Same pixel budget as spectrallock.engine.MAX_IMAGE_PIXELS. Checked from IHDR before inflate.
-export const MAX_IMAGE_PIXELS = 40000000;
+export const MAX_IMAGE_PIXELS = 2000000;
+export const MAX_IMAGE_SIDE = 16384;
+export const MAX_INFLATE_BYTES = 16 * 1024 * 1024;
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -604,13 +606,47 @@ function chunk(type, data) {
   return concat([u32be(data.length), t, data, u32be(crc)]);
 }
 
-async function inflate(u8) {
-  const ds = new DecompressionStream("deflate");
+async function inflate(u8, maxOut, format = "deflate") {
+  // Read while writing. Waiting for write() to finish before reading the
+  // output deadlocks once the decompressed bytes fill the pipe.
+  const ds = new DecompressionStream(format);
+  const reader = ds.readable.getReader();
   const writer = ds.writable.getWriter();
-  await writer.write(u8);
-  await writer.close();
-  const ab = await new Response(ds.readable).arrayBuffer();
-  return new Uint8Array(ab);
+  const chunks = [];
+  let total = 0;
+  let writeErr = null;
+  const writing = (async () => {
+    try {
+      await writer.write(u8);
+      await writer.close();
+    } catch (err) {
+      writeErr = err;
+    }
+  })();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (maxOut != null && total > maxOut) {
+        const err = new Error("That picture is too big to open safely.");
+        try { await reader.cancel(err); } catch { /* already closed */ }
+        try { await writer.abort(err); } catch { /* already closed */ }
+        throw err;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { await writing; } catch { /* abort rejects the write */ }
+  }
+  if (writeErr && total === 0) throw writeErr;
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const part of chunks) {
+    out.set(part, o);
+    o += part.byteLength;
+  }
+  return out;
 }
 
 async function deflate(u8) {
@@ -633,6 +669,7 @@ function paeth(a, b, c) {
 function overPixelCap(w, h) {
   if (!Number.isFinite(w) || !Number.isFinite(h)) return true;
   if (w <= 0 || h <= 0) return true;
+  if (w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE) return true;
   if (w > MAX_IMAGE_PIXELS || h > MAX_IMAGE_PIXELS) return true;
   return w * h > MAX_IMAGE_PIXELS;
 }
@@ -645,27 +682,33 @@ export async function decodePng(bytes) {
   let sawHeader = false;
   const idats = [];
   while (off + 8 <= bytes.length) {
-    const len = (bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3];
+    const len = ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
+    if (len > bytes.length - off - 12) {
+      throw new Error("PNG chunk exceeds the buffer");
+    }
     const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
     const data = bytes.subarray(off + 8, off + 8 + len);
     if (type === "IHDR") {
-      // >>> 0 keeps widths at or above 2^31 from becoming negative before the cap check.
+      if (sawHeader) throw new Error("PNG has a second IHDR");
+      // >>> 0 keeps widths at or above 2^31 from becoming a negative count before the cap check.
       w = ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) >>> 0;
       h = ((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) >>> 0;
       depth = data[8]; ctype = data[9]; interlace = data[12];
       sawHeader = true;
+      if (overPixelCap(w, h)) throw new Error("That picture is too big to open safely.");
     } else if (type === "IDAT") {
       idats.push(data);
     } else if (type === "IEND") break;
     off += 12 + len;
   }
-  if (sawHeader && overPixelCap(w, h)) {
-    throw new Error("That picture is too big to open safely.");
-  }
   if (depth !== 8 || interlace !== 0) throw new Error("PNG must be 8-bit non-interlaced");
   if (![0, 2, 4, 6].includes(ctype)) throw new Error("PNG color type not supported (need gray/RGB)");
-  const inflated = await inflate(concat(idats));
   const bpp = ctype === 0 ? 1 : ctype === 2 ? 3 : ctype === 4 ? 2 : 4;
+  const expected = h * (1 + w * bpp);
+  if (!Number.isFinite(expected) || expected < 0) {
+    throw new Error("That picture is too big to open safely.");
+  }
+  const inflated = await inflate(concat(idats), expected);
   const stride = w * bpp;
   const raw = new Uint8Array(h * stride);
   let src = 0;
@@ -1558,15 +1601,14 @@ export async function unredactFromB64(b64, extras = {}) {
   return base;
 }
 
-async function inflateBytes(u8) {
+export async function inflateBytes(u8) {
   if (typeof DecompressionStream !== "function") return null;
   for (const enc of ["deflate", "deflate-raw"]) {
     try {
-      const ds = new DecompressionStream(enc);
-      const ab = await new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer();
-      return new Uint8Array(ab);
-    } catch {
-      /* try next */
+      return await inflate(u8, MAX_INFLATE_BYTES, enc);
+    } catch (err) {
+      const message = String(err && err.message || err);
+      if (message.includes("too big")) throw err;
     }
   }
   return null;

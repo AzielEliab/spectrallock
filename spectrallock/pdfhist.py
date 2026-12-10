@@ -21,8 +21,9 @@ import hashlib
 import io
 import re
 import shutil
-import zlib
 from typing import Any
+
+from spectrallock.engine import InflateCapExceeded, inflate_capped
 
 DEEP_CAPABILITIES = (
     "historical_page_dereference",
@@ -148,12 +149,7 @@ def sha256_hex(data: bytes) -> str:
 
 
 def _inflate(data: bytes) -> bytes | None:
-    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS, zlib.MAX_WBITS | 16):
-        try:
-            return zlib.decompress(data, wbits)
-        except zlib.error:
-            continue
-    return None
+    return inflate_capped(data)
 
 
 def unescape_pdf_literal(raw: bytes) -> bytes:
@@ -247,7 +243,10 @@ def _stream_payload(obj_body: bytes) -> tuple[bytes | None, str | None, int | No
             filt = arr.group(1).decode("ascii", errors="replace")
     stream_offset = idx + consumed
     if filt in {"FlateDecode", "Fl"}:
-        inflated = _inflate(payload)
+        try:
+            inflated = _inflate(payload)
+        except InflateCapExceeded:
+            return None, filt, stream_offset
         return (inflated if inflated is not None else payload), filt, stream_offset
     return payload, filt, stream_offset
 
