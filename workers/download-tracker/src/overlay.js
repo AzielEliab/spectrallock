@@ -69,9 +69,10 @@ export const MAX_PDF_REVISIONS = 80;
 // revisions * objects. 80 short revisions of a 4-id file stay under the isolate.
 // 80 revisions with hundreds of objects cross it.
 export const MAX_REV_OBJECT_PRODUCT = 20000;
-// revisions * file length. 80 revisions of a few dozen KB stay under.
-// 80 revisions of a few hundred KB cross the isolate.
-export const MAX_REV_BYTE_PRODUCT = 5_000_000;
+// revisions * file length. 80 short revisions are 24,577 bytes (product
+// 1,966,160) and stay accepted. 80 revisions that carry a few dozen words
+// each pass 3,000,000 and cross the isolate, so the product stops there.
+export const MAX_REV_BYTE_PRODUCT = 3_000_000;
 // Declared classic xref rows, summed across tables. A 20,000-row table
 // and a 70,000-row table recopied per revision both pass 128 MB.
 export const MAX_XREF_ROWS = 4096;
@@ -79,9 +80,20 @@ export const MAX_XREF_ROWS = 4096;
 export const MAX_FOLLOW_REFS_PER_PAGE = 128;
 export const MAX_FOLLOW_REFS = 8192;
 export const MAX_CONTENTS_DEPTH = 32;
-// Sum of /Type /Page body bytes. The 3,000-page route fixture is about 240 KB.
-// Padded page bodies of the same count cross the isolate.
-export const MAX_PAGE_BODY_BYTES = 320 * 1024;
+// Sum of /Type /Page body bytes. The 3,000-page route fixture is 219,000 bytes.
+// A 30-byte pad on each of those pages is 309,000 and was still under 320 KiB.
+export const MAX_PAGE_BODY_BYTES = 256 * 1024;
+// Pages and streams together. 1,000 + 1,000 and 1,749 + 1,750 crossed the
+// isolate; the old 3,500 sum did not count stream payload. One unit is added
+// per 4 KiB of stream payload so a 400-byte stream weighs more than a dot.
+export const MAX_PAGE_STREAM_SUM = 1500;
+export const PAGE_STREAM_BYTE_UNIT = 4096;
+// One revision never trips the revision products. Copies of one object id,
+// including ObjStm member ids, are refused before those lists are built.
+export const MAX_ONE_REVISION_COPIES = 8;
+// Follow steps if every page walked its shared /Font /Contents chain.
+// The 3,000-page fixture is about 6,000 steps. A shared fan of 120 is not.
+export const MAX_EXPANDED_FOLLOW = 16384;
 export const PDF_STREAM_TOO_BIG = "That PDF stream is too big to open safely.";
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
@@ -1374,7 +1386,10 @@ function countClassicXrefs(u8) {
   return count;
 }
 
-function bodyHasType(u8, start, end, name) {
+function bodyHasType(u8, start, end, name, boundary = true) {
+  // boundary true matches /Type /Page\\b. XRef and ObjStm follow the parser,
+  // whose /Type\\s*\\/XRef and /Type\\s*\\/ObjStm have no word boundary, so
+  // /XRefX and /ObjStmX count.
   let from = start;
   while (from < end) {
     const at = findAsciiBefore(u8, "/Type", from, end);
@@ -1385,11 +1400,31 @@ function bodyHasType(u8, start, end, name) {
       const nameAt = p + 1;
       let ok = nameAt + name.length <= end;
       for (let j = 0; ok && j < name.length; j++) ok = u8[nameAt + j] === name.charCodeAt(j);
-      if (ok && !isWordByte(u8[nameAt + name.length] || 0)) return true;
+      const next = u8[nameAt + name.length] || 0;
+      if (ok && (!boundary || !isWordByte(next))) return true;
     }
     from = at + 5;
   }
   return false;
+}
+
+function readUint(u8, p, end) {
+  // Same integer token as Number(/\\d+/) in the parser, including leading zeros.
+  // Stops at the first non-digit. Values past the safe integer range count as over.
+  let n = 0;
+  let digits = 0;
+  let overflow = false;
+  const limit = end == null ? u8.length : end;
+  while (p < limit && u8[p] >= 48 && u8[p] <= 57) {
+    if (!overflow) {
+      if (n > 1e15) overflow = true;
+      else n = n * 10 + (u8[p] - 48);
+    }
+    digits += 1;
+    p += 1;
+  }
+  if (overflow) n = 1e16;
+  return { n, digits, p };
 }
 
 function firstStreamAt(u8, start, end) {
@@ -1416,15 +1451,8 @@ function readDictN(u8, start, end) {
     }
     let p = after;
     while (p < end && isJsSpaceByte(u8[p])) p += 1;
-    let n = 0;
-    let digits = 0;
-    while (p < end && u8[p] >= 48 && u8[p] <= 57) {
-      n = n * 10 + (u8[p] - 48);
-      digits += 1;
-      p += 1;
-      if (digits > 9) break;
-    }
-    if (digits) return n;
+    const num = readUint(u8, p, end);
+    if (num.digits) return num.n;
     from = at + 2;
   }
   return 0;
@@ -1454,6 +1482,10 @@ function startsWithAscii(u8, p, needle) {
 }
 
 function countDeclaredXrefRows(u8) {
+  // Same subsection header as parseClassicXrefsJs: /^(\\d+)\\s+(\\d+)\\s+/.
+  // Space, tab, CR, and LF all separate the two numbers. A tab or a newline
+  // can end the header. Zero-padded counts are the full integer, not 10 digits.
+  // An entry is offset, generation, then n or f, and is not a header.
   let total = 0;
   let from = 0;
   while (from < u8.length) {
@@ -1468,31 +1500,28 @@ function countDeclaredXrefRows(u8) {
     while (p < u8.length) {
       while (p < u8.length && isJsSpaceByte(u8[p])) p += 1;
       if (startsWithAscii(u8, p, "trailer") || startsWithAscii(u8, p, "startxref")) break;
-      let digits = 0;
-      while (p < u8.length && u8[p] >= 48 && u8[p] <= 57) {
-        digits += 1;
-        p += 1;
-      }
-      if (!digits) break;
-      while (p < u8.length && u8[p] === 32) p += 1;
-      let count = 0;
-      let countDigits = 0;
-      while (p < u8.length && u8[p] >= 48 && u8[p] <= 57) {
-        count = count * 10 + (u8[p] - 48);
-        countDigits += 1;
-        p += 1;
-        if (countDigits > 9) break;
-      }
-      if (!countDigits) break;
+      const first = readUint(u8, p);
+      if (!first.digits) break;
+      p = first.p;
+      if (p >= u8.length || !isJsSpaceByte(u8[p])) break;
+      while (p < u8.length && isJsSpaceByte(u8[p])) p += 1;
+      const count = readUint(u8, p);
+      if (!count.digits) break;
+      p = count.p;
       let q = p;
-      while (q < u8.length && u8[q] === 32) q += 1;
-      if (q < u8.length && (u8[q] === 10 || u8[q] === 13)) {
-        total += count;
+      while (q < u8.length && (u8[q] === 32 || u8[q] === 9)) q += 1;
+      const next = q < u8.length ? u8[q] : 0;
+      if (next === 110 || next === 102) {
+        while (p < u8.length && u8[p] !== 10 && u8[p] !== 13) p += 1;
+        continue;
+      }
+      if (p < u8.length && isJsSpaceByte(u8[p])) {
+        total += count.n;
         if (total > MAX_XREF_ROWS) return total;
         p = q;
         continue;
       }
-      while (p < u8.length && u8[p] !== 10 && u8[p] !== 13) p += 1;
+      break;
     }
   }
   return total;
@@ -1543,6 +1572,168 @@ function chainDepth(links, starts) {
   return maxDepth;
 }
 
+const FOLLOW_KEYS = ["Contents", "Resources", "XObject", "Font", "ToUnicode", "Annots", "Metadata", "PieceInfo", "StructParents", "AcroForm"];
+
+function followKeyLen(u8, p, end) {
+  for (let k = 0; k < FOLLOW_KEYS.length; k++) {
+    const key = FOLLOW_KEYS[k];
+    const n = key.length;
+    if (p + n > end) continue;
+    let ok = true;
+    for (let j = 0; j < n; j++) {
+      if (u8[p + j] !== key.charCodeAt(j)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    if (isWordByte(u8[p + n] || 0)) continue;
+    return n;
+  }
+  return 0;
+}
+
+function readRefId(u8, p, end) {
+  while (p < end && isJsSpaceByte(u8[p])) p += 1;
+  const id = readUint(u8, p, end);
+  if (!id.digits) return null;
+  p = id.p;
+  while (p < end && isJsSpaceByte(u8[p])) p += 1;
+  const gen = readUint(u8, p, end);
+  if (!gen.digits) return null;
+  p = gen.p;
+  while (p < end && isJsSpaceByte(u8[p])) p += 1;
+  if (p >= end || u8[p] !== 82) return null;
+  return { id: id.n, p: p + 1 };
+}
+
+function collectFollowTargets(u8, start, end) {
+  // Same edges dereference walks: /Key N G R, and /Key << ... N G R ... >> up to the first '>'.
+  const targets = [];
+  let p = start;
+  while (p < end) {
+    if (u8[p] !== 47) {
+      p += 1;
+      continue;
+    }
+    const n = followKeyLen(u8, p + 1, end);
+    if (!n) {
+      p += 1;
+      continue;
+    }
+    let q = p + 1 + n;
+    while (q < end && isJsSpaceByte(u8[q])) q += 1;
+    if (q + 1 < end && u8[q] === 60 && u8[q + 1] === 60) {
+      const nestEnd = (() => {
+        for (let i = q + 2; i < end; i++) if (u8[i] === 62) return i;
+        return end;
+      })();
+      let r = q + 2;
+      while (r < nestEnd) {
+        const ref = readRefId(u8, r, nestEnd);
+        if (!ref) {
+          r += 1;
+          continue;
+        }
+        targets.push(ref.id);
+        r = ref.p;
+      }
+      p = nestEnd;
+      continue;
+    }
+    const ref = readRefId(u8, q, end);
+    if (ref) {
+      targets.push(ref.id);
+      p = ref.p;
+      continue;
+    }
+    p = q + 1;
+  }
+  return targets;
+}
+
+function streamHeaderStart(u8, streamAt) {
+  let p = streamAt + 6;
+  if (p < u8.length && u8[p] === 32) p += 1;
+  if (p < u8.length && u8[p] === 13) {
+    p += 1;
+    if (p < u8.length && u8[p] === 10) p += 1;
+  } else if (p < u8.length && u8[p] === 10) {
+    p += 1;
+  } else if (!(p > streamAt + 6 && u8[p - 1] === 32)) {
+    return -1;
+  }
+  return p;
+}
+
+function maxObjStmMemberCopies(u8, bodyStart, bodyEnd, members, first) {
+  const streamAt = firstStreamAt(u8, bodyStart, bodyEnd);
+  if (streamAt < 0 || members < 1) return 1;
+  const start = streamHeaderStart(u8, streamAt);
+  if (start < 0) return 1;
+  const headerEnd = Math.min(bodyEnd, start + Math.max(0, first));
+  const counts = new Map();
+  let max = 1;
+  let p = start;
+  let pair = 0;
+  while (p < headerEnd && pair < members) {
+    while (p < headerEnd && isJsSpaceByte(u8[p])) p += 1;
+    const id = readUint(u8, p, headerEnd);
+    if (!id.digits) break;
+    p = id.p;
+    while (p < headerEnd && isJsSpaceByte(u8[p])) p += 1;
+    const off = readUint(u8, p, headerEnd);
+    if (!off.digits) break;
+    p = off.p;
+    const copies = (counts.get(id.n) || 0) + 1;
+    counts.set(id.n, copies);
+    if (copies > max) max = copies;
+    pair += 1;
+    if (max > MAX_ONE_REVISION_COPIES) return max;
+  }
+  return max;
+}
+
+function readDictFirst(u8, start, end) {
+  let from = start;
+  while (from < end) {
+    const at = findAsciiBefore(u8, "/First", from, end);
+    if (at < 0) return 0;
+    const after = at + 6;
+    if (isWordByte(u8[after] || 0)) {
+      from = after;
+      continue;
+    }
+    let p = after;
+    while (p < end && isJsSpaceByte(u8[p])) p += 1;
+    const num = readUint(u8, p, end);
+    if (num.digits) return num.n;
+    from = at + 6;
+  }
+  return 0;
+}
+
+function expandedFollowSteps(pageIds, refs) {
+  let steps = 0;
+  for (let i = 0; i < pageIds.length; i++) {
+    const seen = new Set();
+    const stack = [pageIds[i]];
+    while (stack.length) {
+      const id = stack.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      steps += 1;
+      if (steps > MAX_EXPANDED_FOLLOW) return steps;
+      const kids = refs.get(id);
+      if (!kids) continue;
+      for (let k = 0; k < kids.length; k++) {
+        if (!seen.has(kids[k])) stack.push(kids[k]);
+      }
+    }
+  }
+  return steps;
+}
+
 export function pdfHistoryShape(u8) {
   const eofCount = countEof(u8);
   const classicCount = countClassicXrefs(u8);
@@ -1562,6 +1753,10 @@ export function pdfHistoryShape(u8) {
   }
   const contentsOf = new Map();
   const pageIds = [];
+  const followOf = new Map();
+  const copiesOf = new Map();
+  let maxCopies = 0;
+  let maxMemberCopies = 1;
   const n = u8.length;
   for (let i = 2; i < n; i++) {
     if (u8[i - 2] !== 111 || u8[i - 1] !== 98 || u8[i] !== 106) continue;
@@ -1578,7 +1773,14 @@ export function pdfHistoryShape(u8) {
     if (p === idEnd) continue;
     if (p >= 0 && u8[p] >= 48 && u8[p] <= 57) continue;
     let idVal = 0;
-    for (let d = p + 1; d <= idEnd && idVal < 1e7; d++) idVal = idVal * 10 + (u8[d] - 48);
+    let idKey = "";
+    for (let d = p + 1; d <= idEnd; d++) {
+      idKey += String.fromCharCode(u8[d]);
+      if (idVal < 1e7) idVal = idVal * 10 + (u8[d] - 48);
+    }
+    const seenCopies = (copiesOf.get(idKey) || 0) + 1;
+    copiesOf.set(idKey, seenCopies);
+    if (seenCopies > maxCopies) maxCopies = seenCopies;
     const bodyStart = i + 1;
     const endRel = findAscii(u8, "endobj", bodyStart);
     const bodyEnd = endRel < 0 ? n : endRel;
@@ -1586,6 +1788,11 @@ export function pdfHistoryShape(u8) {
     if (streamAt >= 0) shape.streams += 1;
     const contentsTarget = firstRefAfter(u8, bodyStart, bodyEnd, "Contents");
     if (contentsTarget) contentsOf.set(idVal, contentsTarget);
+    const followedIds = collectFollowTargets(u8, bodyStart, bodyEnd);
+    if (followedIds.length) {
+      const prior = followOf.get(idVal);
+      followOf.set(idVal, prior ? prior.concat(followedIds) : followedIds);
+    }
     if (bodyHasType(u8, bodyStart, bodyEnd, "Page")) {
       shape.pages += 1;
       shape.pageBytes += Math.max(0, bodyEnd - bodyStart);
@@ -1601,9 +1808,14 @@ export function pdfHistoryShape(u8) {
         return shape;
       }
     }
-    if (bodyHasType(u8, bodyStart, bodyEnd, "XRef")) shape.xrefStreams += 1;
-    if (streamAt >= 0 && bodyHasType(u8, bodyStart, bodyEnd, "ObjStm")) {
-      shape.members += readDictN(u8, bodyStart, bodyEnd);
+    if (bodyHasType(u8, bodyStart, bodyEnd, "XRef", false)) shape.xrefStreams += 1;
+    if (streamAt >= 0 && bodyHasType(u8, bodyStart, bodyEnd, "ObjStm", false)) {
+      const members = readDictN(u8, bodyStart, bodyEnd);
+      shape.members += members;
+      const memberCopies = maxObjStmMemberCopies(
+        u8, bodyStart, bodyEnd, members, readDictFirst(u8, bodyStart, bodyEnd),
+      );
+      if (memberCopies > maxMemberCopies) maxMemberCopies = memberCopies;
     }
     shape.objects += 1;
     if (shape.objects > MAX_PDF_OBJECTS) {
@@ -1643,12 +1855,29 @@ export function pdfHistoryShape(u8) {
     shape.over = "revision-bytes";
     return shape;
   }
-  if (shape.pages > 0 && shape.streams > 0 && shape.pages + shape.streams > 3500) {
-    shape.over = "page-streams";
+  if (shape.revisions <= 1 && maxCopies > MAX_ONE_REVISION_COPIES) {
+    shape.over = "repeated-id";
     return shape;
+  }
+  if (maxMemberCopies > MAX_ONE_REVISION_COPIES) {
+    shape.over = "repeated-id";
+    return shape;
+  }
+  if (shape.pages > 0 && shape.streams > 0) {
+    const payload = pdfHistoryStreamBytes(u8);
+    const weight = shape.pages + shape.streams + Math.floor(payload.total / PAGE_STREAM_BYTE_UNIT);
+    if (weight > MAX_PAGE_STREAM_SUM) {
+      shape.over = "page-streams";
+      return shape;
+    }
   }
   if (shape.contentsDepth > MAX_CONTENTS_DEPTH) {
     shape.over = "contents-depth";
+    return shape;
+  }
+  const expanded = expandedFollowSteps(pageIds, followOf);
+  if (expanded > MAX_EXPANDED_FOLLOW) {
+    shape.over = "shared-walk";
     return shape;
   }
   return shape;
@@ -2854,6 +3083,7 @@ export async function locatePdfHistory(u8) {
   };
 
   const followKeys = ["Contents", "Resources", "XObject", "Font", "ToUnicode", "Annots", "Metadata", "PieceInfo", "StructParents", "AcroForm"];
+  let expandedFollow = 0;
   for (const page of pages) {
     const inTree = tree.size === 0 || tree.has(page.id);
     const leftoverPage = !inTree;
@@ -2863,13 +3093,18 @@ export async function locatePdfHistory(u8) {
     const seen = new Set();
     const walk = (obj, via, depth = 0) => {
       if (!obj || walk.over) return;
-      if (depth > MAX_CONTENTS_DEPTH || followed.length >= MAX_FOLLOW_REFS_PER_PAGE) {
+      if (depth > MAX_CONTENTS_DEPTH || followed.length >= MAX_FOLLOW_REFS_PER_PAGE || expandedFollow > MAX_EXPANDED_FOLLOW) {
         walk.over = true;
         return;
       }
       const key = obj.id + ":" + obj.offset + ":" + via;
       if (seen.has(key)) return;
       seen.add(key);
+      expandedFollow += 1;
+      if (expandedFollow > MAX_EXPANDED_FOLLOW) {
+        walk.over = true;
+        return;
+      }
       followed.push({ via, object_id: `${obj.id} ${obj.gen}`, offset: obj.offset, invented: false });
       if (graph[via] && !graph[via].includes(`${obj.id} ${obj.gen}`)) graph[via].push(`${obj.id} ${obj.gen}`);
       for (const k of followKeys) {

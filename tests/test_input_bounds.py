@@ -1313,11 +1313,12 @@ if (mode === "budget") {{
         (pin_dir / f"{name}.pdf").write_bytes(blob)
     pin_script = f"""
 import {{ readFileSync, readdirSync }} from "node:fs";
-import {{ pdfHistoryOverBudget, MAX_PDF_OBJECTS, MAX_PDF_PAGES, MAX_PDF_STREAMS, MAX_PDF_REVISIONS, MAX_REV_OBJECT_PRODUCT, MAX_REV_BYTE_PRODUCT, MAX_XREF_ROWS, MAX_FOLLOW_REFS_PER_PAGE, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES }} from {json.dumps(str(OVERLAY))};
+import {{ pdfHistoryOverBudget, MAX_PDF_OBJECTS, MAX_PDF_PAGES, MAX_PDF_STREAMS, MAX_PDF_REVISIONS, MAX_REV_OBJECT_PRODUCT, MAX_REV_BYTE_PRODUCT, MAX_XREF_ROWS, MAX_FOLLOW_REFS_PER_PAGE, MAX_FOLLOW_REFS, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES, MAX_PAGE_STREAM_SUM, PAGE_STREAM_BYTE_UNIT, MAX_ONE_REVISION_COPIES, MAX_EXPANDED_FOLLOW }} from {json.dumps(str(OVERLAY))};
 const out = {{
   MAX_PDF_OBJECTS, MAX_PDF_PAGES, MAX_PDF_STREAMS, MAX_PDF_REVISIONS,
   MAX_REV_OBJECT_PRODUCT, MAX_REV_BYTE_PRODUCT, MAX_XREF_ROWS,
-  MAX_FOLLOW_REFS_PER_PAGE, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES,
+  MAX_FOLLOW_REFS_PER_PAGE, MAX_FOLLOW_REFS, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES,
+  MAX_PAGE_STREAM_SUM, PAGE_STREAM_BYTE_UNIT, MAX_ONE_REVISION_COPIES, MAX_EXPANDED_FOLLOW,
 }};
 for (const name of readdirSync(process.argv[1])) {{
   const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
@@ -1339,11 +1340,16 @@ process.stdout.write(JSON.stringify(out));
     assert pinned["MAX_PDF_STREAMS"] == 4000
     assert pinned["MAX_PDF_REVISIONS"] == 80
     assert pinned["MAX_REV_OBJECT_PRODUCT"] == 20000
-    assert pinned["MAX_REV_BYTE_PRODUCT"] == 5_000_000
+    assert pinned["MAX_REV_BYTE_PRODUCT"] == 3_000_000
     assert pinned["MAX_XREF_ROWS"] == 4096
     assert pinned["MAX_FOLLOW_REFS_PER_PAGE"] == 128
+    assert pinned["MAX_FOLLOW_REFS"] == 8192
     assert pinned["MAX_CONTENTS_DEPTH"] == 32
-    assert pinned["MAX_PAGE_BODY_BYTES"] == 320 * 1024
+    assert pinned["MAX_PAGE_BODY_BYTES"] == 256 * 1024
+    assert pinned["MAX_PAGE_STREAM_SUM"] == 1500
+    assert pinned["PAGE_STREAM_BYTE_UNIT"] == 4096
+    assert pinned["MAX_ONE_REVISION_COPIES"] == 8
+    assert pinned["MAX_EXPANDED_FOLLOW"] == 16384
     assert pinned["eof-80.pdf"]["over"] is False
     assert pinned["eof-80.pdf"]["revisions"] == 80
     assert pinned["eof-81.pdf"]["reason"] == "revision-count"
@@ -1386,3 +1392,207 @@ process.stdout.write(JSON.stringify(out));
     peak_path.parent.mkdir(parents=True, exist_ok=True)
     peak_path.write_text(json.dumps(peaks, indent=2))
     (tmp_path / "peaks.json").write_text(json.dumps(peaks, indent=2))
+
+
+def test_isolate_gaps_refuse_before_the_peak(tmp_path: Path) -> None:
+    """Shapes that passed the earlier caps and still crossed 128 MB.
+
+    Page/stream sums account for payload size. Newline, tab, and zero-padded
+    xref headers count before the parse. /XRefX and /ObjStmX use the parser's
+    token rules. One revision cannot repeat an object id without bound.
+    A shared font or contents chain is not walked once per page past the cap.
+    A two-page file that shares one font still reports that font on both pages.
+    """
+    def pages(count: int, pad: str = "", extra: str = "") -> bytes:
+        body = (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 1 0 R "
+            + pad
+            + extra
+            + ">>"
+        )
+        parts = [b"%PDF-1.4\n"]
+        for i in range(1, count + 1):
+            parts.append(f"{i} 0 obj\n{body}\nendobj\n".encode())
+        parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+        return b"".join(parts)
+
+    def streams(pages_n: int, streams_n: int, payload: int) -> bytes:
+        parts = [b"%PDF-1.4\n"]
+        body = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 1 0 R >>"
+        for i in range(1, pages_n + 1):
+            parts.append(f"{i} 0 obj\n{body}\nendobj\n".encode())
+        raw = b"A" * payload
+        for i in range(pages_n + 1, pages_n + streams_n + 1):
+            parts.append(
+                f"{i} 0 obj\n<< /Length {payload} >>\nstream\n".encode()
+                + raw
+                + b"\nendstream\nendobj\n"
+            )
+        parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+        return b"".join(parts)
+
+    def xref_headers(header: bytes, times: int = 1) -> bytes:
+        parts = [b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n"]
+        row = b"0000000000 65535 f \n"
+        for i in range(times):
+            parts.append(header.replace(b"{i}", str(i).encode()))
+            parts.append(row)
+            parts.append(row)
+        parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+        return b"".join(parts)
+
+    cases = {
+        "pad30": pages(3000, pad="x" * 30),
+        "ps1000": streams(1000, 1000, 1),
+        "pc400": streams(1749, 1750, 400),
+        "nl": xref_headers(b"0\n70000\n"),
+        "tab": xref_headers(b"0\t70000\n"),
+        "tabend": xref_headers(b"0 70000\t"),
+        "zero": xref_headers(b"0 000000000070000\n"),
+        "nl17": b"".join(
+            [b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n"]
+            + [f"{i * 4000}\n4000\n".encode() for i in range(17)]
+            + [b"trailer\n<<>>\nstartxref\n0\n%%EOF\n"]
+        ),
+        "free-nl": b"".join(
+            [b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n"]
+            + [b"0\n4096\n0000000000 65535 f \n" for _ in range(18)]
+            + [b"trailer\n<<>>\nstartxref\n0\n%%EOF\n"]
+        ),
+        "dups": b"%PDF-1.4\n" + b"1 0 obj\n<<>>\nendobj\n" * 30 + b"trailer\n<<>>\nstartxref\n0\n%%EOF\n",
+        "xrefx": b"%PDF-1.4\n"
+        + b"".join(
+            f"{i} 0 obj\n<< /Type /XRefX /Size 1 /Pad ({'x' * 600}) >>\nendobj\n".encode()
+            for i in range(1, 81)
+        )
+        + b"trailer\n<<>>\nstartxref\n0\n%%EOF\n",
+        "objstmx": b"%PDF-1.4\n1 0 obj\n<< /Type /ObjStmX /N 60000 /First 0 /Length 1 >>\nstream\n.\nendstream\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF\n",
+        "nzeros": b"%PDF-1.4\n1 0 obj\n<< /Type /ObjStm /N 00000000060000 /First 0 /Length 1 >>\nstream\n.\nendstream\nendobj\ntrailer\n<<>>\nstartxref\n0\n%%EOF\n",
+        "refs5": pages(2000, extra="/A 1 0 R /B 1 0 R /C 1 0 R "),
+    }
+    # Shared resources: 3,000 pages, one font dict, 120 fonts.
+    font_refs = " ".join(f"/F{i} {i + 3} 0 R" for i in range(120))
+    fani = [b"%PDF-1.4\n", f"2 0 obj\n<< /Font << {font_refs} >> >>\nendobj\n".encode()]
+    fani.extend(f"{i} 0 obj\n<< /Type /Font >>\nendobj\n".encode() for i in range(3, 123))
+    fani.extend(
+        f"{200 + i} 0 obj\n<< /Type /Page /Resources 2 0 R >>\nendobj\n".encode() for i in range(3000)
+    )
+    fani.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    cases["fani"] = b"".join(fani)
+    chain = [b"%PDF-1.4\n"]
+    for depth in range(31):
+        nxt = 3500 + depth + 1
+        chain.append(f"{3500 + depth} 0 obj\n<< /Contents {nxt} 0 R >>\nendobj\n".encode())
+    chain.extend(
+        f"{i} 0 obj\n<< /Type /Page /Contents 3500 0 R >>\nendobj\n".encode() for i in range(1, 801)
+    )
+    chain.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    cases["chain"] = b"".join(chain)
+    shared = (
+        b"%PDF-1.4\n"
+        b"3 0 obj\n<< /Type /Page /Resources 5 0 R /Contents 6 0 R >>\nendobj\n"
+        b"4 0 obj\n<< /Type /Page /Resources 5 0 R /Contents 6 0 R >>\nendobj\n"
+        b"5 0 obj\n<< /Font << /F1 7 0 R >> >>\nendobj\n"
+        b"6 0 obj\n<< /Length 8 >>\nstream\nBT (Hi) Tj ET\nendstream\nendobj\n"
+        b"7 0 obj\n<< /Type /Font /BaseFont /Helv >>\nendobj\n"
+        b"trailer\n<<>>\nstartxref\n0\n%%EOF\n"
+    )
+    reasons = {
+        "pad30": "page-bytes",
+        "ps1000": "page-streams",
+        "pc400": "page-streams",
+        "nl": "xref-rows",
+        "tab": "xref-rows",
+        "tabend": "xref-rows",
+        "zero": "xref-rows",
+        "nl17": "xref-rows",
+        "free-nl": "xref-rows",
+        "dups": "repeated-id",
+        "xrefx": "revision-bytes",
+        "objstmx": "objstm",
+        "nzeros": "objstm",
+        "refs5": "follow-refs",
+        "fani": "shared-walk",
+        "chain": "shared-walk",
+    }
+    folder = tmp_path / "gaps"
+    folder.mkdir()
+    for name, blob in cases.items():
+        (folder / f"{name}.pdf").write_bytes(blob)
+    (folder / "shared.pdf").write_bytes(shared)
+    node = shutil.which("node")
+    assert node
+    budget_script = f"""
+import {{ readFileSync, readdirSync }} from "node:fs";
+import {{ pdfHistoryOverBudget, locatePdfHistory }} from {json.dumps(str(OVERLAY))};
+const out = {{}};
+for (const name of readdirSync(process.argv[1])) {{
+  if (!name.endsWith(".pdf")) continue;
+  const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
+  out[name] = pdfHistoryOverBudget(bytes);
+}}
+const shared = new Uint8Array(readFileSync(process.argv[1] + "/shared.pdf"));
+const hist = await locatePdfHistory(shared);
+out.sharedFonts = (hist.page_revisions || []).map((p) => (p.graph && p.graph.Font) || []);
+out.sharedRefuse = hist.refuse_code || "";
+process.stdout.write(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", budget_script, str(folder)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-500:]
+    got = json.loads(proc.stdout)
+    for name, reason in reasons.items():
+        assert got[f"{name}.pdf"]["reason"] == reason, (name, got[f"{name}.pdf"])
+        assert got[f"{name}.pdf"]["over"] is True
+    assert got["nzeros.pdf"]["members"] == 60000
+    assert got["objstmx.pdf"]["members"] == 60000
+    assert got["sharedRefuse"] == ""
+    assert got["sharedFonts"] == [["7 0"], ["7 0"]]
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    route_script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const bytes = readFileSync(process.argv[1]);
+const mode = process.argv[2];
+const b64 = Buffer.from(bytes).toString("base64");
+const res = await worker.fetch(new Request("https://spectrallock.test" + mode, {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: JSON.stringify({{ b64, op: "locate" }}),
+}}), {{}});
+const data = JSON.parse(await res.text());
+process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_code || "", hwm: hwm() }}));
+"""
+    routes = {
+        "pad30": ["/v1/unredact"],
+        "ps1000": ["/v1/unredact", "/v1/lift", "/v1/redact-locate"],
+        "pc400": ["/v1/unredact"],
+        "nl17": ["/v1/unredact"],
+        "dups": ["/v1/unredact", "/v1/lift", "/v1/redact-locate"],
+        "fani": ["/v1/unredact", "/v1/lift"],
+        "chain": ["/v1/redact-locate"],
+        "xrefx": ["/v1/unredact"],
+        "nzeros": ["/v1/unredact"],
+    }
+    for name, modes in routes.items():
+        for mode in modes:
+            proc = subprocess.run(
+                [node, "--no-warnings", "--input-type=module", "-e", route_script, str(folder / f"{name}.pdf"), mode],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert proc.returncode == 0, (name, mode, proc.stderr[-400:])
+            row = json.loads(proc.stdout)
+            assert row["status"] == 413, (name, mode, row)
+            assert row["refuse"] == "SL-UNREDACT-LIMIT"
+            assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])
