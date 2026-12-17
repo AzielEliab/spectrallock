@@ -1313,12 +1313,12 @@ if (mode === "budget") {{
         (pin_dir / f"{name}.pdf").write_bytes(blob)
     pin_script = f"""
 import {{ readFileSync, readdirSync }} from "node:fs";
-import {{ pdfHistoryOverBudget, MAX_PDF_OBJECTS, MAX_PDF_PAGES, MAX_PDF_STREAMS, MAX_PDF_REVISIONS, MAX_REV_OBJECT_PRODUCT, MAX_REV_BYTE_PRODUCT, MAX_XREF_ROWS, MAX_FOLLOW_REFS_PER_PAGE, MAX_FOLLOW_REFS, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES, MAX_PAGE_STREAM_SUM, PAGE_STREAM_BYTE_UNIT, MAX_ONE_REVISION_COPIES, MAX_EXPANDED_FOLLOW }} from {json.dumps(str(OVERLAY))};
+import {{ pdfHistoryOverBudget, MAX_PDF_OBJECTS, MAX_PDF_PAGES, MAX_PDF_STREAMS, MAX_PDF_REVISIONS, MAX_REV_OBJECT_PRODUCT, MAX_REV_BYTE_PRODUCT, MAX_XREF_ROWS, MAX_FOLLOW_REFS_PER_PAGE, MAX_FOLLOW_REFS, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES, MAX_PAGE_LITERAL_BYTES, MAX_PAGE_STREAM_SUM, PAGE_STREAM_BYTE_UNIT, MAX_ONE_REVISION_COPIES, MAX_EXPANDED_FOLLOW }} from {json.dumps(str(OVERLAY))};
 const out = {{
   MAX_PDF_OBJECTS, MAX_PDF_PAGES, MAX_PDF_STREAMS, MAX_PDF_REVISIONS,
   MAX_REV_OBJECT_PRODUCT, MAX_REV_BYTE_PRODUCT, MAX_XREF_ROWS,
   MAX_FOLLOW_REFS_PER_PAGE, MAX_FOLLOW_REFS, MAX_CONTENTS_DEPTH, MAX_PAGE_BODY_BYTES,
-  MAX_PAGE_STREAM_SUM, PAGE_STREAM_BYTE_UNIT, MAX_ONE_REVISION_COPIES, MAX_EXPANDED_FOLLOW,
+  MAX_PAGE_LITERAL_BYTES, MAX_PAGE_STREAM_SUM, PAGE_STREAM_BYTE_UNIT, MAX_ONE_REVISION_COPIES, MAX_EXPANDED_FOLLOW,
 }};
 for (const name of readdirSync(process.argv[1])) {{
   const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
@@ -1345,7 +1345,8 @@ process.stdout.write(JSON.stringify(out));
     assert pinned["MAX_FOLLOW_REFS_PER_PAGE"] == 128
     assert pinned["MAX_FOLLOW_REFS"] == 8192
     assert pinned["MAX_CONTENTS_DEPTH"] == 32
-    assert pinned["MAX_PAGE_BODY_BYTES"] == 250 * 1024
+    assert pinned["MAX_PAGE_BODY_BYTES"] == 220 * 1024
+    assert pinned["MAX_PAGE_LITERAL_BYTES"] == 4096
     assert pinned["MAX_PAGE_STREAM_SUM"] == 1500
     assert pinned["PAGE_STREAM_BYTE_UNIT"] == 4096
     assert pinned["MAX_ONE_REVISION_COPIES"] == 8
@@ -1700,6 +1701,112 @@ process.stdout.write(JSON.stringify({{
 """
     modes = ["/v1/unredact", "/v1/lift", "/v1/redact-locate", "/v1/recover"]
     for name in shapes:
+        for mode in modes:
+            proc = subprocess.run(
+                [node, "--no-warnings", "--input-type=module", "-e", route_script, str(folder / f"{name}.pdf"), mode],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert proc.returncode == 0, (name, mode, proc.stderr[-400:])
+            row = json.loads(proc.stdout)
+            assert row["status"] == 413, (name, mode, row)
+            assert row["refuse"] in {"SL-UNREDACT-LIMIT", "SL-RECOVER-LIMIT"}
+            assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])
+
+
+def _pad_pages(count: int, pad: int) -> bytes:
+    body = (
+        b"<< /Type /Page /Parent 2 0 R /Contents 1 0 R /Pad ("
+        + (b"x" * pad)
+        + b") >>"
+    )
+    parts = [b"%PDF-1.4\n"]
+    for i in range(1, count + 1):
+        parts.append(f"{i} 0 obj\n".encode() + body + b"\nendobj\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def _dummy_eof_copies(copies: int, size: int = 0) -> bytes:
+    """Same numeric id, `copies` times, plus that many bare %%EOF markers and no xref."""
+    body = b"<<>>" if size <= 0 else b"<<" + (b"A" * size) + b">>"
+    parts = [b"%PDF-1.4\n"]
+    for _ in range(copies):
+        parts.append(b"1 0 obj\n" + body + b"\nendobj\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n")
+    parts.extend([b"%%EOF\n"] * copies)
+    return b"".join(parts)
+
+
+def test_short_pad_and_dummy_eof_copies(tmp_path: Path) -> None:
+    """Pads under 256,000 body bytes, and %%EOF markers that are not xref revisions.
+
+    3,000 MediaBox pages stay inside the page-body cap. A 10-byte /Pad on that
+    many pages does not. Bare %%EOF markers do not raise the copy cap.
+    """
+    shapes = {
+        "pagespad3000x10": _pad_pages(3000, 10),
+        "pagespad3000x20": _pad_pages(3000, 20),
+        "pagespad3000x28": _pad_pages(3000, 28),
+        "dup-eof-20": _dummy_eof_copies(20),
+        "dup-eof-50": _dummy_eof_copies(50, 300),
+        "dup-eof-80": _dummy_eof_copies(80, 300),
+    }
+    assert len(shapes["pagespad3000x20"]) > 0
+    folder = tmp_path / "near"
+    folder.mkdir()
+    for name, blob in shapes.items():
+        (folder / f"{name}.pdf").write_bytes(blob)
+    node = shutil.which("node")
+    assert node
+    budget_script = f"""
+import {{ readFileSync, readdirSync }} from "node:fs";
+import {{ pdfHistoryOverBudget }} from {json.dumps(str(OVERLAY))};
+const out = {{}};
+for (const name of readdirSync(process.argv[1])) {{
+  const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
+  out[name] = pdfHistoryOverBudget(bytes);
+}}
+process.stdout.write(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", budget_script, str(folder)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-400:]
+    budgets = json.loads(proc.stdout)
+    for name in ("pagespad3000x10", "pagespad3000x20", "pagespad3000x28"):
+        assert budgets[f"{name}.pdf"]["reason"] == "page-bytes", (name, budgets[f"{name}.pdf"])
+    for name in ("dup-eof-20", "dup-eof-50", "dup-eof-80"):
+        assert budgets[f"{name}.pdf"]["reason"] == "repeated-id", (name, budgets[f"{name}.pdf"])
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    route_script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const bytes = readFileSync(process.argv[1]);
+const mode = process.argv[2];
+const b64 = Buffer.from(bytes).toString("base64");
+const res = await worker.fetch(new Request("https://spectrallock.test" + mode, {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: JSON.stringify({{ b64, op: "locate", filename: "shape.pdf" }}),
+}}), {{}});
+const data = JSON.parse(await res.text());
+process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_code || "", hwm: hwm() }}));
+"""
+    pad_modes = ["/v1/unredact", "/v1/lift", "/v1/redact-locate"]
+    dup_modes = ["/v1/unredact", "/v1/lift", "/v1/redact-locate", "/v1/recover"]
+    plan = [(name, pad_modes) for name in ("pagespad3000x10", "pagespad3000x20", "pagespad3000x28")]
+    plan += [(name, dup_modes) for name in ("dup-eof-20", "dup-eof-50", "dup-eof-80")]
+    for name, modes in plan:
         for mode in modes:
             proc = subprocess.run(
                 [node, "--no-warnings", "--input-type=module", "-e", route_script, str(folder / f"{name}.pdf"), mode],

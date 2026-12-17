@@ -80,18 +80,20 @@ export const MAX_XREF_ROWS = 4096;
 export const MAX_FOLLOW_REFS_PER_PAGE = 128;
 export const MAX_FOLLOW_REFS = 8192;
 export const MAX_CONTENTS_DEPTH = 32;
-// Sum of /Type /Page body bytes. The 3,000-page route fixture is 219,000 bytes.
-// The same count with no MediaBox and a 30-byte /Pad is 261,000 and crossed
-// the isolate while staying under 256 KiB.
-export const MAX_PAGE_BODY_BYTES = 250 * 1024;
+// Sum of /Type /Page body bytes. The 3,000-page MediaBox fixture is 219,000
+// bytes and stays accepted. A 20-byte /Pad and no MediaBox is 231,000.
+export const MAX_PAGE_BODY_BYTES = 220 * 1024;
+// Literal bytes inside page objects. A 10-byte /Pad on 3,000 pages is 30,000
+// and crossed the isolate while the body sum stayed under the cap above.
+export const MAX_PAGE_LITERAL_BYTES = 4096;
 // Pages and streams together. 1,000 + 1,000 and 1,749 + 1,750 crossed the
 // isolate; the old 3,500 sum did not count stream payload. One unit is added
 // per 4 KiB of stream payload so a 400-byte stream weighs more than a dot.
 export const MAX_PAGE_STREAM_SUM = 1500;
 export const PAGE_STREAM_BYTE_UNIT = 4096;
-// Copies of one numeric object id. One revision allows 8. More revisions
-// allow one copy per revision, so an incremental update can rewrite an object
-// on every %%EOF. Leading zeros are the same id. ObjStm member ids use this too.
+// Copies of one numeric object id. A file with no xref table allows 8.
+// A classic xref or /Type /XRef revision allows one copy per that revision.
+// Bare %%EOF markers do not raise this cap. Leading zeros are the same id.
 export const MAX_ONE_REVISION_COPIES = 8;
 // Follow steps if every page walked its shared /Font /Contents chain.
 // The 3,000-page fixture is about 6,000 steps. A shared fan of 120 is not.
@@ -1460,6 +1462,28 @@ function readDictN(u8, start, end) {
   return 0;
 }
 
+function literalBytesIn(u8, start, end) {
+  let total = 0;
+  for (let i = start; i < end; i++) {
+    if (u8[i] !== 40) continue;
+    if (i > start && u8[i - 1] === 92) continue;
+    let depth = 1;
+    let j = i + 1;
+    while (j < end && depth > 0) {
+      if (u8[j] === 92 && j + 1 < end) {
+        j += 2;
+        continue;
+      }
+      if (u8[j] === 40) depth += 1;
+      else if (u8[j] === 41) depth -= 1;
+      if (depth > 0) total += 1;
+      j += 1;
+    }
+    i = j - 1;
+  }
+  return total;
+}
+
 function countEof(u8) {
   let total = 0;
   let from = 0;
@@ -1759,6 +1783,7 @@ export function pdfHistoryShape(u8) {
   const copiesOf = new Map();
   let maxCopies = 0;
   let maxMemberCopies = 1;
+  let pageLiteralBytes = 0;
   const n = u8.length;
   for (let i = 2; i < n; i++) {
     if (u8[i - 2] !== 111 || u8[i - 1] !== 98 || u8[i] !== 106) continue;
@@ -1812,6 +1837,11 @@ export function pdfHistoryShape(u8) {
         shape.over = "page-bytes";
         return shape;
       }
+      pageLiteralBytes += literalBytesIn(u8, bodyStart, bodyEnd);
+      if (shape.pages >= 1500 && pageLiteralBytes > MAX_PAGE_LITERAL_BYTES) {
+        shape.over = "page-bytes";
+        return shape;
+      }
     }
     if (bodyHasType(u8, bodyStart, bodyEnd, "XRef", false)) shape.xrefStreams += 1;
     if (streamAt >= 0 && bodyHasType(u8, bodyStart, bodyEnd, "ObjStm", false)) {
@@ -1860,7 +1890,10 @@ export function pdfHistoryShape(u8) {
     shape.over = "revision-bytes";
     return shape;
   }
-  const copyCap = Math.max(MAX_ONE_REVISION_COPIES, shape.revisions);
+  // %%EOF alone is not an incremental revision. Only a classic xref table
+  // or a /Type /XRef object raises the number of copies one id may have.
+  const structuralRevisions = classicCount + shape.xrefStreams;
+  const copyCap = Math.max(MAX_ONE_REVISION_COPIES, structuralRevisions);
   if (maxCopies > copyCap || maxMemberCopies > copyCap) {
     shape.over = "repeated-id";
     return shape;
