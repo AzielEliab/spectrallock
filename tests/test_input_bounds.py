@@ -610,3 +610,191 @@ def test_many_flate_streams_stay_inside_isolate(tmp_path: Path) -> None:
         assert got["hwm"] < 128 * 1024
         peaks[count] = got["hwm"]
     assert peaks[90] > peaks[60]
+
+
+def _text_objects(count: int) -> bytes:
+    parts = [b"%PDF-1.4\n"]
+    for i in range(1, count + 1):
+        parts.append(f"{i} 0 obj\n(Hello {i})\nendobj\n".encode())
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def _pad_objects(count: int, target: int) -> bytes:
+    raw = _text_objects(count)
+    trailer = b"trailer\n<<>>\nstartxref\n0\n%%EOF\n"
+    assert raw.endswith(trailer)
+    head = raw[: -len(trailer)]
+    gap = target - len(head) - len(trailer)
+    assert gap >= 1
+    return head + b"%" + (b"A" * (gap - 1)) + trailer
+
+
+def test_object_count_twin_and_stream_delimiters(tmp_path: Path) -> None:
+    """Object count and twin_b64 are bounded before the copies that blow the isolate.
+
+    6,000 text objects is still parsed. One more object is refused. A
+    1,500,000-byte PDF of many small objects is refused on the route.
+    twin_b64 over 2,000,000 characters is refused before decode.
+    """
+    cap = 6000
+    exact = tmp_path / "obj-exact.pdf"
+    exact.write_bytes(_text_objects(cap))
+    over = tmp_path / "obj-over.pdf"
+    over.write_bytes(_text_objects(cap + 1))
+    many = tmp_path / "obj-route.pdf"
+    many.write_bytes(_pad_objects(26053, 1_500_000))
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+import {{
+  countPdfObjects, pdfHistoryStreamBytes, pdfHistoryOverBudget,
+  unredactFromB64, recoverFromB64,
+  MAX_PDF_OBJECTS, MAX_HOSTED_B64_CHARS, MAX_PDF_HISTORY_BYTES,
+}} from {json.dumps(str(OVERLAY))};
+if (MAX_PDF_OBJECTS !== 6000) throw new Error("objects " + MAX_PDF_OBJECTS);
+if (MAX_HOSTED_B64_CHARS !== 2000000) throw new Error("b64 cap " + MAX_HOSTED_B64_CHARS);
+if (MAX_PDF_HISTORY_BYTES !== 2097152) throw new Error("bytes " + MAX_PDF_HISTORY_BYTES);
+
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+function load(path) {{
+  return new Uint8Array(readFileSync(path));
+}}
+const enc = new TextEncoder();
+const lf = pdfHistoryStreamBytes(enc.encode("%PDF-1.4\\n1 0 obj\\n<<>>\\nstream\\nABCD\\nendstream\\nendobj\\n%%EOF\\n"));
+const cr = pdfHistoryStreamBytes(enc.encode("%PDF-1.4\\n1 0 obj\\n<<>>\\nstream\\rABCD\\rendstream\\nendobj\\n%%EOF\\n"));
+const sp = pdfHistoryStreamBytes(enc.encode("%PDF-1.4\\n1 0 obj\\n<<>>\\nstream ABCDendstream\\nendobj\\n%%EOF\\n"));
+if (lf.total !== 4 || cr.total !== 4 || sp.total !== 4) {{
+  throw new Error("delimiters " + JSON.stringify({{ lf, cr, sp }}));
+}}
+
+const exactU8 = load(process.argv[1]);
+const overU8 = load(process.argv[2]);
+const manyU8 = load(process.argv[3]);
+if (countPdfObjects(exactU8) !== 6000) throw new Error("exact count " + countPdfObjects(exactU8));
+if (countPdfObjects(overU8) !== 6001) throw new Error("over count " + countPdfObjects(overU8));
+const exactBudget = pdfHistoryOverBudget(exactU8);
+const overBudget = pdfHistoryOverBudget(overU8);
+const manyBudget = pdfHistoryOverBudget(manyU8);
+const exactB64 = Buffer.from(exactU8).toString("base64");
+const exactOut = await unredactFromB64(exactB64, {{ op: "locate" }});
+const directHwm = hwm();
+const overB64 = Buffer.from(overU8).toString("base64");
+const overOut = await unredactFromB64(overB64, {{ op: "locate" }});
+const overRec = await recoverFromB64(overB64, {{ op: "locate", filename: "many.pdf" }});
+
+async function post(route, body) {{
+  const res = await worker.fetch(new Request("https://spectrallock.test" + route, {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+    body: JSON.stringify(body),
+  }}), {{}});
+  const text = await res.text();
+  let data = null;
+  try {{ data = JSON.parse(text); }} catch {{ data = null; }}
+  return {{ status: res.status, data, hwm: hwm() }};
+}}
+const manyB64 = Buffer.from(manyU8).toString("base64");
+if (manyB64.length !== 2000000) throw new Error("b64 " + manyB64.length);
+const routeUn = await post("/v1/unredact", {{ b64: manyB64, op: "locate" }});
+const routeRec = await post("/v1/recover", {{ b64: manyB64, op: "locate", filename: "many.pdf" }});
+const directMany = await unredactFromB64(manyB64, {{ op: "locate" }});
+const directManyHwm = hwm();
+
+const tiny = Buffer.from("%PDF-1.4\\n1 0 obj\\n<<>>\\nendobj\\n%%EOF\\n").toString("base64");
+const atCap = "A".repeat(2000000);
+const overCap = "A".repeat(2000001);
+const twinOk = await post("/v1/unredact", {{ b64: tiny, twin_b64: atCap, op: "locate" }});
+const twinOver = await post("/v1/unredact", {{ b64: tiny, twin_b64: overCap, op: "locate" }});
+const twinRecover = await post("/v1/recover", {{ b64: tiny, twin_b64: overCap, op: "locate", filename: "a.pdf" }});
+const directTwin = await unredactFromB64(tiny, {{ op: "locate", twin_b64: overCap }});
+
+process.stdout.write(JSON.stringify({{
+  exactBudget, overBudget, manyBudget,
+  exactError: exactOut.error || "",
+  exactObjects: exactOut.pdf_object_count || 0,
+  directHwm,
+  overError: overOut.error || "",
+  overRefuse: overOut.refuse_code || "",
+  overRecover: overRec.refuse_code || "",
+  overRecoverError: overRec.error || "",
+  routeUn, routeRec,
+  directManyError: directMany.error || "",
+  directManyRefuse: directMany.refuse_code || "",
+  directManyHwm,
+  twinOk: twinOk.status,
+  twinOver: twinOver.status,
+  twinOverError: (twinOver.data && twinOver.data.error) || "",
+  twinRecover: twinRecover.status,
+  directTwinError: directTwin.error || "",
+}}));
+"""
+    node = shutil.which("node")
+    assert node
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", script, str(exact), str(over), str(many)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(proc.stdout)
+    assert got["exactBudget"]["over"] is False
+    assert got["exactBudget"]["objects"] == cap
+    assert got["exactError"] == ""
+    assert got["exactObjects"] == cap
+    assert got["directHwm"] < 128 * 1024
+    assert got["overBudget"]["over"] is True
+    assert got["overBudget"]["reason"] == "object-count"
+    assert got["overBudget"]["objects"] == cap + 1
+    assert got["overError"] == "That PDF history is too big to open safely."
+    assert got["overRefuse"] == "SL-UNREDACT-LIMIT"
+    assert got["overRecover"] == "SL-RECOVER-LIMIT"
+    assert got["overRecoverError"] == "That PDF history is too big to open safely."
+    assert got["manyBudget"]["reason"] == "object-count"
+    assert len(many.read_bytes()) == 1_500_000
+    assert got["routeUn"]["status"] == 413
+    assert got["routeUn"]["hwm"] < 128 * 1024
+    assert got["routeRec"]["status"] == 413
+    assert got["routeRec"]["hwm"] < 128 * 1024
+    assert got["directManyRefuse"] == "SL-UNREDACT-LIMIT"
+    assert got["directManyHwm"] < 128 * 1024
+    assert got["twinOk"] != 413
+    assert got["twinOver"] == 413
+    assert got["twinOverError"] == "payload too large for hosted preview"
+    assert got["twinRecover"] == 413
+    assert got["directTwinError"] == "payload too large for hosted preview"
+    eight = tmp_path / "twin-8mib.bin"
+    eight.write_bytes(b"\x01" * (8 * 1024 * 1024))
+    eight_script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const tiny = Buffer.from("%PDF-1.4\\n1 0 obj\\n<<>>\\nendobj\\n%%EOF\\n").toString("base64");
+const twin = readFileSync(process.argv[1]).toString("base64");
+const res = await worker.fetch(new Request("https://spectrallock.test/v1/unredact", {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: JSON.stringify({{ b64: tiny, twin_b64: twin, op: "locate" }}),
+}}), {{}});
+const text = await res.text();
+process.stdout.write(JSON.stringify({{ status: res.status, hwm: hwm(), error: JSON.parse(text).error }}));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", eight_script, str(eight)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    eight_got = json.loads(proc.stdout)
+    assert eight_got["status"] == 413
+    assert eight_got["error"] == "payload too large for hosted preview"
+    assert eight_got["hwm"] < 128 * 1024

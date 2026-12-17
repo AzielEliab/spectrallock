@@ -47,6 +47,15 @@ export const MAX_PDF_HISTORY_BYTES = 2 * 1024 * 1024;
 // PDF wrappers around a full stream budget (objects, xref, trailer).
 export const PDF_HISTORY_WRAPPER_SLACK = 64 * 1024;
 export const PDF_HISTORY_TOO_BIG = "That PDF history is too big to open safely.";
+// 2026-12-17 correction: POST /v1 accepts at most this many base64 characters
+// (1,500,000 decoded bytes). The 2 MiB cap above is the parser ceiling for a
+// buffer passed in directly. A main upload hits the character cap first.
+export const MAX_HOSTED_B64_CHARS = 2_000_000;
+// Many small objects, not stream bytes, were the remaining isolate blow-up.
+// 6,000 text objects stayed near 108 MB through POST /v1/unredact.
+// 8,000 reached about 125 MB. One more object than this cap is refused
+// before the per-object lists are built.
+export const MAX_PDF_OBJECTS = 6000;
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -1229,9 +1238,15 @@ export function pdfHistoryStreamBytes(u8) {
       continue;
     }
     let pos = at + 6;
-    if (pos < u8.length && u8[pos] === 13 && pos + 1 < u8.length && u8[pos + 1] === 10) pos += 2;
-    else if (pos < u8.length && u8[pos] === 10) pos += 1;
-    else {
+    // stream may be followed by one space, then CR, LF, or CRLF.
+    // CR alone and a bare space are real delimiters and must count.
+    if (pos < u8.length && u8[pos] === 32) pos += 1;
+    if (pos < u8.length && u8[pos] === 13) {
+      pos += 1;
+      if (pos < u8.length && u8[pos] === 10) pos += 1;
+    } else if (pos < u8.length && u8[pos] === 10) {
+      pos += 1;
+    } else if (!(pos > at + 6 && u8[pos - 1] === 32)) {
       from = at + 6;
       continue;
     }
@@ -1241,6 +1256,8 @@ export function pdfHistoryStreamBytes(u8) {
     if (payloadEnd > pos && u8[payloadEnd - 1] === 10) {
       payloadEnd -= 1;
       if (payloadEnd > pos && u8[payloadEnd - 1] === 13) payloadEnd -= 1;
+    } else if (payloadEnd > pos && u8[payloadEnd - 1] === 13) {
+      payloadEnd -= 1;
     }
     const len = payloadEnd - pos;
     if (len > 0) {
@@ -1253,15 +1270,49 @@ export function pdfHistoryStreamBytes(u8) {
   return { total, count, over: total > MAX_PDF_HISTORY_BYTES };
 }
 
+function isJsSpaceByte(b) {
+  // Same ASCII set as a JS \s class on a Latin-1 string: tab, LF, VT, FF, CR, space, NBSP.
+  return b === 9 || b === 10 || b === 11 || b === 12 || b === 13 || b === 32 || b === 160;
+}
+
+export function countPdfObjects(u8) {
+  // Matches locatePdfBytes' /(?:^|[^0-9])(\d+)\s+(\d+)\s+obj/ without copying the file.
+  let count = 0;
+  const n = u8.length;
+  for (let i = 2; i < n; i++) {
+    if (u8[i - 2] !== 111 || u8[i - 1] !== 98 || u8[i] !== 106) continue;
+    if (i < 3 || !isJsSpaceByte(u8[i - 3])) continue;
+    let p = i - 3;
+    while (p >= 0 && isJsSpaceByte(u8[p])) p -= 1;
+    const genEnd = p;
+    while (p >= 0 && u8[p] >= 48 && u8[p] <= 57) p -= 1;
+    if (p === genEnd) continue;
+    if (p < 0 || !isJsSpaceByte(u8[p])) continue;
+    while (p >= 0 && isJsSpaceByte(u8[p])) p -= 1;
+    const idEnd = p;
+    while (p >= 0 && u8[p] >= 48 && u8[p] <= 57) p -= 1;
+    if (p === idEnd) continue;
+    if (p >= 0 && u8[p] >= 48 && u8[p] <= 57) continue;
+    count += 1;
+    if (count > MAX_PDF_OBJECTS) return count;
+    i += 2;
+  }
+  return count;
+}
+
 export function pdfHistoryOverBudget(u8) {
   if (!u8 || u8.length > MAX_PDF_HISTORY_BYTES + PDF_HISTORY_WRAPPER_SLACK) {
-    return { over: true, total: 0, count: 0, reason: "pdf-length" };
+    return { over: true, total: 0, count: 0, objects: 0, reason: "pdf-length" };
+  }
+  const objects = countPdfObjects(u8);
+  if (objects > MAX_PDF_OBJECTS) {
+    return { over: true, total: 0, count: 0, objects, reason: "object-count" };
   }
   const streams = pdfHistoryStreamBytes(u8);
   if (streams.over || streams.total > MAX_PDF_HISTORY_BYTES) {
-    return { over: true, total: streams.total, count: streams.count, reason: "stream-sum" };
+    return { over: true, total: streams.total, count: streams.count, objects, reason: "stream-sum" };
   }
-  return { over: false, total: streams.total, count: streams.count, reason: "" };
+  return { over: false, total: streams.total, count: streams.count, objects, reason: "" };
 }
 
 export function locatePdfBytes(u8) {
@@ -1568,6 +1619,15 @@ export function unredactFromBytes(u8, extras = {}) {
 }
 
 export async function unredactFromB64(b64, extras = {}) {
+  const twinEarly = extras.twin_b64 || extras.twin;
+  if (typeof twinEarly === "string" && twinEarly.length > MAX_HOSTED_B64_CHARS) {
+    return {
+      error: "payload too large for hosted preview",
+      refuse_code: REFUSE_HISTORY,
+      stop: true,
+      advisory: UNREDACT_NOTE,
+    };
+  }
   let u8;
   try {
     u8 = b64ToBytes(b64);
@@ -1612,7 +1672,9 @@ export async function unredactFromB64(b64, extras = {}) {
     base.orphans = hist.orphans;
     base.revision_graph = hist.revision_graph;
     const twinB64 = extras.twin_b64 || extras.twin;
-    if (twinB64) {
+    if (typeof twinB64 === "string" && twinB64.length > MAX_HOSTED_B64_CHARS) {
+      base.twin_diff = { comparable: false, invented: false, note: "payload too large for hosted preview" };
+    } else if (twinB64) {
       try {
         const twinU8 = typeof twinB64 === "string" ? b64ToBytes(twinB64) : twinB64;
         const twinHist = await locatePdfHistory(twinU8);
@@ -2785,6 +2847,17 @@ function zipNamesJs(u8) {
 }
 
 export async function recoverFromB64(b64, extras = {}) {
+  if (typeof extras.twin_b64 === "string" && extras.twin_b64.length > MAX_HOSTED_B64_CHARS) {
+    return {
+      error: "payload too large for hosted preview",
+      refuse_code: "SL-RECOVER-LIMIT",
+      refused: [{ code: "SL-RECOVER-LIMIT", note: "payload too large for hosted preview", invented: false }],
+      note: "payload too large for hosted preview",
+      stop: true,
+      no_lie: true,
+      invented: false,
+    };
+  }
   let u8;
   try {
     u8 = b64ToBytes(b64);
@@ -2829,8 +2902,10 @@ export async function recoverFromB64(b64, extras = {}) {
   }
   if (det.kind === "pdf" && pdfHistoryOverBudget(u8).over) {
     env.refuse_code = "SL-RECOVER-LIMIT";
+    env.error = PDF_HISTORY_TOO_BIG;
     env.refused.push({ code: "SL-RECOVER-LIMIT", note: PDF_HISTORY_TOO_BIG, invented: false });
     env.note = PDF_HISTORY_TOO_BIG;
+    env.stop = true;
     return env;
   }
   const text = bytesToLatin(u8);
@@ -2842,8 +2917,10 @@ export async function recoverFromB64(b64, extras = {}) {
     const hist = await locatePdfHistory(u8);
     if (hist.refuse_code === REFUSE_HISTORY) {
       env.refuse_code = "SL-RECOVER-LIMIT";
+      env.error = PDF_HISTORY_TOO_BIG;
       env.refused.push({ code: "SL-RECOVER-LIMIT", note: PDF_HISTORY_TOO_BIG, invented: false });
       env.note = PDF_HISTORY_TOO_BIG;
+      env.stop = true;
       return env;
     }
     env.revision_graph = hist.revision_graph || env.revision_graph;
@@ -2877,6 +2954,14 @@ export async function recoverFromB64(b64, extras = {}) {
   for (const rec of env.recovered) rec.preview = suppressSecretJs(rec.preview || "");
   env.secret_material_present = !!env.secret_material_present || env.secrets.length > 0;
   env.recovered_count = env.recovered.length;
+  if (typeof extras.twin_b64 === "string" && extras.twin_b64.length > MAX_HOSTED_B64_CHARS) {
+    env.error = "payload too large for hosted preview";
+    env.refuse_code = "SL-RECOVER-LIMIT";
+    env.refused.push({ code: "SL-RECOVER-LIMIT", note: "payload too large for hosted preview", invented: false });
+    env.note = "payload too large for hosted preview";
+    env.stop = true;
+    return env;
+  }
   if (extras.twin_b64) {
     try {
       const twin = await recoverFromB64(extras.twin_b64, { op: "locate", filename: "twin" });

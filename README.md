@@ -283,6 +283,8 @@ flutter run
 
 2026-12-17: The hosted pixel budget is 2,000,000 pixels, and each side is at most 16,384. A photograph of about 12 megapixels is refused before decode. Hosted PDF history refuses `SL-UNREDACT-LIMIT` when stream payloads sum to more than 2 MiB, before those bytes are copied. The per-stream inflate cap stays 16 MiB. Local Python memory figures are samples; peak RSS depends on pixel content and on the machine.
 
+2026-12-17 correction: a hosted POST accepts at most 2,000,000 base64 characters (1,500,000 decoded bytes). That character cap is what a main upload hits; the 2 MiB parser ceiling applies when a larger buffer is passed in directly. `twin_b64` uses the same character cap before decode. PDF history also refuses above 6,000 objects. `/v1/recover` answers that limit with HTTP 413.
+
 Isolated counter: Worker `spectrallock-download-tracker`, project `spectrallock`,
 KV `SPECTRALLOCK_DOWNLOADS`. `totalKey` `spectrallock|__total__`. `/download`
 serves gzip from Worker assets (`private, no-store`). No 302 to GitHub.
