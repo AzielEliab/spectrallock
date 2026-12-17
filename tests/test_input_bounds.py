@@ -2036,3 +2036,97 @@ process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_c
                 assert row["status"] == 413, (name, mode, row)
                 assert row["refuse"] in {"SL-UNREDACT-LIMIT", "SL-RECOVER-LIMIT"}
             assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])
+
+
+def _page_with_fragment(count: int, fragment: bytes) -> bytes:
+    body = b"<< /Type /Page /Parent 2 0 R /Contents 1 0 R " + fragment + b" >>"
+    parts = [b"%PDF-1.4\n"]
+    for i in range(1, count + 1):
+        parts.append(f"{i} 0 obj\n".encode() + body + b"\nendobj\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def test_backslash_before_page_string(tmp_path: Path) -> None:
+    """A '(' after a backslash outside a string is still a literal.
+
+    pages3000 has no page strings. rev80's page objects have none either.
+    """
+    shapes = {
+        "pad-slash": _page_with_fragment(3000, b"/Pad\\(abcdef)"),
+        "pad-two": _page_with_fragment(3000, b"/Pad \\\\(abcdef)"),
+        "pad-space": _page_with_fragment(3000, b"/Pad \\(abcdef)"),
+        "pad-array": _page_with_fragment(3000, b"/Pad [\\(abcdef)]"),
+        "pages3000": _page_objects(3000),
+        "rev80": _incremental(80),
+    }
+    folder = tmp_path / "slashopen"
+    folder.mkdir()
+    for name, blob in shapes.items():
+        (folder / f"{name}.pdf").write_bytes(blob)
+    node = shutil.which("node")
+    assert node
+    budget_script = f"""
+import {{ readFileSync, readdirSync }} from "node:fs";
+import {{ pdfHistoryOverBudget }} from {json.dumps(str(OVERLAY))};
+const out = {{}};
+for (const name of readdirSync(process.argv[1])) {{
+  const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
+  out[name] = pdfHistoryOverBudget(bytes);
+}}
+process.stdout.write(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", budget_script, str(folder)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-400:]
+    budgets = json.loads(proc.stdout)
+    assert budgets["pages3000.pdf"]["over"] is False
+    assert budgets["rev80.pdf"]["over"] is False
+    for name in ("pad-slash", "pad-two", "pad-space", "pad-array"):
+        assert budgets[f"{name}.pdf"]["reason"] == "page-bytes", (name, budgets[f"{name}.pdf"])
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    route_script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const bytes = readFileSync(process.argv[1]);
+const mode = process.argv[2];
+const b64 = Buffer.from(bytes).toString("base64");
+const res = await worker.fetch(new Request("https://spectrallock.test" + mode, {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: JSON.stringify({{ b64, op: "locate", filename: "shape.pdf" }}),
+}}), {{}});
+const data = JSON.parse(await res.text());
+process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_code || "", hwm: hwm() }}));
+"""
+    modes = ["/v1/unredact", "/v1/lift", "/v1/redact-locate", "/v1/recover"]
+    for name in shapes:
+        for mode in modes:
+            proc = subprocess.run(
+                [node, "--no-warnings", "--input-type=module", "-e", route_script, str(folder / f"{name}.pdf"), mode],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            assert proc.returncode == 0, (name, mode, proc.stderr[-400:])
+            row = json.loads(proc.stdout)
+            if name in {"pages3000", "rev80"}:
+                if name == "pages3000" and mode == "/v1/lift":
+                    assert row["status"] == 409, (name, mode, row)
+                    assert row["refuse"] == "SL-UNREDACT-OPAQUE"
+                else:
+                    assert row["status"] == 200, (name, mode, row)
+                assert row["refuse"] not in {"SL-UNREDACT-LIMIT", "SL-RECOVER-LIMIT"}
+            else:
+                assert row["status"] == 413, (name, mode, row)
+                assert row["refuse"] in {"SL-UNREDACT-LIMIT", "SL-RECOVER-LIMIT"}
+            assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])

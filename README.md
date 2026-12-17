@@ -299,6 +299,8 @@ flutter run
 
 2026-12-17 correction: a backslash inside a page string was skipped, so `/Pad (\(\(\()`, `/Pad (\)\)\))`, and `/Pad (\\\\)` on 3,000 pages stayed under the 4,096 string cap and under 220 KiB. Each escape now counts its source bytes: the backslash, the escaped byte, an octal run, and a CR or LF line continuation. Measured refusals before the history walk, on this machine, stayed under 131,072 KB: those three pads 73,240–75,048 KB on `/v1/unredact`, `/v1/lift`, `/v1/redact-locate`, and `/v1/recover`. These are the shapes that were measured. 3,000 MediaBox pages and 80 short revisions stay accepted.
 
+2026-12-17 correction: a `(` after a backslash outside a string was skipped, so `/Pad\(abcdef)`, `/Pad \\(abcdef)`, `/Pad \(abcdef)`, and `/Pad [\(abcdef)]` on 3,000 pages were not counted. Outside a string that backslash is an ordinary byte and the `(` opens the literal. `%` comments and `<...>` hex strings have no such skip. Measured refusals before the history walk, on this machine, stayed under 131,072 KB: those four pads 71,976–74,900 KB on `/v1/unredact`, `/v1/lift`, `/v1/redact-locate`, and `/v1/recover`. These are the shapes that were measured. 3,000 MediaBox pages and 80 short revisions stay accepted.
+
 Isolated counter: Worker `spectrallock-download-tracker`, project `spectrallock`,
 KV `SPECTRALLOCK_DOWNLOADS`. `totalKey` `spectrallock|__total__`. `/download`
 serves gzip from Worker assets (`private, no-store`). No 302 to GitHub.

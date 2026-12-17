@@ -1473,7 +1473,9 @@ function literalBytesIn(u8, start, end) {
   let total = 0;
   for (let i = start; i < end; i++) {
     if (u8[i] === 40) {
-      if (i > start && u8[i - 1] === 92) continue;
+      // Outside a string, '\' is an ordinary byte. "/Pad\(abcdef)" is a real
+      // literal. Escapes are handled only after this '(' opens the string.
+      // '%' comments and '<' hex strings have no matching outer skip.
       let depth = 1;
       let j = i + 1;
       while (j < end && depth > 0) {
