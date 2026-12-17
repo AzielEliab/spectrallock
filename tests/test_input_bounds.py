@@ -1340,12 +1340,12 @@ process.stdout.write(JSON.stringify(out));
     assert pinned["MAX_PDF_STREAMS"] == 4000
     assert pinned["MAX_PDF_REVISIONS"] == 80
     assert pinned["MAX_REV_OBJECT_PRODUCT"] == 20000
-    assert pinned["MAX_REV_BYTE_PRODUCT"] == 3_000_000
+    assert pinned["MAX_REV_BYTE_PRODUCT"] == 2_500_000
     assert pinned["MAX_XREF_ROWS"] == 4096
     assert pinned["MAX_FOLLOW_REFS_PER_PAGE"] == 128
     assert pinned["MAX_FOLLOW_REFS"] == 8192
     assert pinned["MAX_CONTENTS_DEPTH"] == 32
-    assert pinned["MAX_PAGE_BODY_BYTES"] == 256 * 1024
+    assert pinned["MAX_PAGE_BODY_BYTES"] == 250 * 1024
     assert pinned["MAX_PAGE_STREAM_SUM"] == 1500
     assert pinned["PAGE_STREAM_BYTE_UNIT"] == 4096
     assert pinned["MAX_ONE_REVISION_COPIES"] == 8
@@ -1595,4 +1595,121 @@ process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_c
             row = json.loads(proc.stdout)
             assert row["status"] == 413, (name, mode, row)
             assert row["refuse"] == "SL-UNREDACT-LIMIT"
+            assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])
+
+
+def _leading_zero_copies(copies: int, width: int, size: int, eofs: int) -> bytes:
+    """`copies` of numeric id 1, each spelled with a different run of leading zeros."""
+    body = b"<<" + (b"A" * size) + b">>"
+    parts = [b"%PDF-1.4\n"]
+    for i in range(copies):
+        ident = ("0" * (i % max(width, 1))) + "1"
+        parts.append(f"{ident} 0 obj\n".encode() + body + b"\nendobj\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n")
+    parts.extend([b"%%EOF\n"] * eofs)
+    return b"".join(parts)
+
+
+def test_page_pad_revision_words_and_leading_zero_ids(tmp_path: Path) -> None:
+    """The caps that still let a file through just under the line.
+
+    A 30-byte /Pad on 3,000 pages with no MediaBox is 261,000 body bytes.
+    70 revisions whose file product is 2,961,700 sit under 3,000,000.
+    Leading zeros and a second %%EOF do not reset the copy count.
+    """
+    pad = b"x" * 30
+    page = b"<< /Type /Page /Parent 2 0 R /Contents 1 0 R /Pad (" + pad + b") >>"
+    parts = [b"%PDF-1.4\n"]
+    for i in range(1, 3001):
+        parts.append(f"{i} 0 obj\n".encode() + page + b"\nendobj\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    pages_pad = b"".join(parts)
+    assert len(pages_pad) == 310_933
+
+    bare = [b"%PDF-1.4\n", b"1 0 obj\n<< /Type /Page >>\nendobj\n"]
+    for _ in range(70):
+        bare.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    grid = b"".join(bare)
+    gap = 42_310 - len(grid) - len(b" /W ()")
+    assert gap > 0
+    grid = grid.replace(b"<< /Type /Page >>", b"<< /Type /Page /W (" + (b"w" * gap) + b") >>", 1)
+    assert len(grid) == 42_310
+    assert 70 * len(grid) == 2_961_700
+
+    shapes = {
+        "pagespad3000x30": pages_pad,
+        "gridbig70x150": grid,
+    }
+    for copies, width, size in ((20, 20, 100), (40, 40, 100), (60, 60, 300), (80, 80, 300)):
+        shapes[f"dupLZ{copies}x{width}x{size}"] = _leading_zero_copies(copies, width, size, 1)
+        shapes[f"dup2r{copies}x{width}x{size}"] = _leading_zero_copies(copies, width, size, 2)
+
+    folder = tmp_path / "tight"
+    folder.mkdir()
+    for name, blob in shapes.items():
+        (folder / f"{name}.pdf").write_bytes(blob)
+    node = shutil.which("node")
+    assert node
+    budget_script = f"""
+import {{ readFileSync, readdirSync }} from "node:fs";
+import {{ pdfHistoryOverBudget }} from {json.dumps(str(OVERLAY))};
+const out = {{}};
+for (const name of readdirSync(process.argv[1])) {{
+  const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
+  out[name] = pdfHistoryOverBudget(bytes);
+}}
+process.stdout.write(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", budget_script, str(folder)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-400:]
+    budgets = json.loads(proc.stdout)
+    assert budgets["pagespad3000x30.pdf"]["reason"] == "page-bytes"
+    assert budgets["gridbig70x150.pdf"]["reason"] == "revision-bytes"
+    for name in shapes:
+        if name.startswith("dup"):
+            assert budgets[f"{name}.pdf"]["reason"] == "repeated-id", (name, budgets[f"{name}.pdf"])
+
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    route_script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const bytes = readFileSync(process.argv[1]);
+const mode = process.argv[2];
+const b64 = Buffer.from(bytes).toString("base64");
+const res = await worker.fetch(new Request("https://spectrallock.test" + mode, {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: JSON.stringify({{ b64, op: "locate", filename: "shape.pdf" }}),
+}}), {{}});
+const data = JSON.parse(await res.text());
+if (data && data.stack && String(data.stack).includes("Invalid string length")) {{
+  throw new Error("RangeError");
+}}
+process.stdout.write(JSON.stringify({{
+  status: res.status, refuse: data.refuse_code || "", hwm: hwm(),
+}}));
+"""
+    modes = ["/v1/unredact", "/v1/lift", "/v1/redact-locate", "/v1/recover"]
+    for name in shapes:
+        for mode in modes:
+            proc = subprocess.run(
+                [node, "--no-warnings", "--input-type=module", "-e", route_script, str(folder / f"{name}.pdf"), mode],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert proc.returncode == 0, (name, mode, proc.stderr[-400:])
+            row = json.loads(proc.stdout)
+            assert row["status"] == 413, (name, mode, row)
+            assert row["refuse"] in {"SL-UNREDACT-LIMIT", "SL-RECOVER-LIMIT"}
             assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])

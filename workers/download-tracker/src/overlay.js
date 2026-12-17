@@ -70,9 +70,9 @@ export const MAX_PDF_REVISIONS = 80;
 // 80 revisions with hundreds of objects cross it.
 export const MAX_REV_OBJECT_PRODUCT = 20000;
 // revisions * file length. 80 short revisions are 24,577 bytes (product
-// 1,966,160) and stay accepted. 80 revisions that carry a few dozen words
-// each pass 3,000,000 and cross the isolate, so the product stops there.
-export const MAX_REV_BYTE_PRODUCT = 3_000_000;
+// 1,966,160) and stay accepted. 70 revisions of about 150 words are
+// 2,961,700 and crossed the isolate, so the product stops at 2,500,000.
+export const MAX_REV_BYTE_PRODUCT = 2_500_000;
 // Declared classic xref rows, summed across tables. A 20,000-row table
 // and a 70,000-row table recopied per revision both pass 128 MB.
 export const MAX_XREF_ROWS = 4096;
@@ -81,15 +81,17 @@ export const MAX_FOLLOW_REFS_PER_PAGE = 128;
 export const MAX_FOLLOW_REFS = 8192;
 export const MAX_CONTENTS_DEPTH = 32;
 // Sum of /Type /Page body bytes. The 3,000-page route fixture is 219,000 bytes.
-// A 30-byte pad on each of those pages is 309,000 and was still under 320 KiB.
-export const MAX_PAGE_BODY_BYTES = 256 * 1024;
+// The same count with no MediaBox and a 30-byte /Pad is 261,000 and crossed
+// the isolate while staying under 256 KiB.
+export const MAX_PAGE_BODY_BYTES = 250 * 1024;
 // Pages and streams together. 1,000 + 1,000 and 1,749 + 1,750 crossed the
 // isolate; the old 3,500 sum did not count stream payload. One unit is added
 // per 4 KiB of stream payload so a 400-byte stream weighs more than a dot.
 export const MAX_PAGE_STREAM_SUM = 1500;
 export const PAGE_STREAM_BYTE_UNIT = 4096;
-// One revision never trips the revision products. Copies of one object id,
-// including ObjStm member ids, are refused before those lists are built.
+// Copies of one numeric object id. One revision allows 8. More revisions
+// allow one copy per revision, so an incremental update can rewrite an object
+// on every %%EOF. Leading zeros are the same id. ObjStm member ids use this too.
 export const MAX_ONE_REVISION_COPIES = 8;
 // Follow steps if every page walked its shared /Font /Contents chain.
 // The 3,000-page fixture is about 6,000 steps. A shared fan of 120 is not.
@@ -1775,8 +1777,11 @@ export function pdfHistoryShape(u8) {
     let idVal = 0;
     let idKey = "";
     for (let d = p + 1; d <= idEnd; d++) {
-      idKey += String.fromCharCode(u8[d]);
-      if (idVal < 1e7) idVal = idVal * 10 + (u8[d] - 48);
+      const ch = u8[d];
+      if (idVal < 1e7) idVal = idVal * 10 + (ch - 48);
+      // "03" and "003" are the same object id as "3". Keep a single 0.
+      if (ch === 48 && idKey.length === 0 && d < idEnd) continue;
+      idKey += String.fromCharCode(ch);
     }
     const seenCopies = (copiesOf.get(idKey) || 0) + 1;
     copiesOf.set(idKey, seenCopies);
@@ -1855,11 +1860,8 @@ export function pdfHistoryShape(u8) {
     shape.over = "revision-bytes";
     return shape;
   }
-  if (shape.revisions <= 1 && maxCopies > MAX_ONE_REVISION_COPIES) {
-    shape.over = "repeated-id";
-    return shape;
-  }
-  if (maxMemberCopies > MAX_ONE_REVISION_COPIES) {
+  const copyCap = Math.max(MAX_ONE_REVISION_COPIES, shape.revisions);
+  if (maxCopies > copyCap || maxMemberCopies > copyCap) {
     shape.over = "repeated-id";
     return shape;
   }
