@@ -84,7 +84,8 @@ export const MAX_CONTENTS_DEPTH = 32;
 // bytes and stays accepted. A 20-byte /Pad and no MediaBox is 231,000.
 export const MAX_PAGE_BODY_BYTES = 220 * 1024;
 // Literal (...) and hex <...> bytes inside page objects, not << >>.
-// A 2-byte hex /Pad on 3,000 pages is 12,000 hex digits and crossed the isolate.
+// Escapes count their source bytes, including the backslash. A 2-byte hex
+// /Pad on 3,000 pages is 12,000 hex digits and crossed the isolate.
 export const MAX_PAGE_LITERAL_BYTES = 4096;
 // A repeated id may be larger than 8 copies only when each copy is indexed by
 // a real xref n-row and the body stays this small. rev80's longest copy is 53.
@@ -1467,6 +1468,8 @@ function readDictN(u8, start, end) {
 
 function literalBytesIn(u8, start, end) {
   // ( ... ) literals and < ... > hex strings. << and >> are dictionary markers.
+  // A backslash escape counts every source byte it consumes: the slash, the
+  // escaped byte, up to three octal digits, and a CR/LF line continuation.
   let total = 0;
   for (let i = start; i < end; i++) {
     if (u8[i] === 40) {
@@ -1474,8 +1477,25 @@ function literalBytesIn(u8, start, end) {
       let depth = 1;
       let j = i + 1;
       while (j < end && depth > 0) {
-        if (u8[j] === 92 && j + 1 < end) {
-          j += 2;
+        if (u8[j] === 92) {
+          const from = j;
+          j += 1;
+          if (j < end) {
+            const n = u8[j];
+            if (n === 13 || n === 10) {
+              j += 1;
+              if (n === 13 && j < end && u8[j] === 10) j += 1;
+            } else if (n >= 48 && n <= 55) {
+              let k = 0;
+              while (k < 3 && j < end && u8[j] >= 48 && u8[j] <= 55) {
+                j += 1;
+                k += 1;
+              }
+            } else {
+              j += 1;
+            }
+          }
+          total += j - from;
           continue;
         }
         if (u8[j] === 40) depth += 1;

@@ -297,6 +297,8 @@ flutter run
 
 2026-12-17 correction: a 2-byte hex `/Pad` on 3,000 pages is 183,000 body bytes, under 220 KiB, because `<...>` was not counted. Page string bytes now include hex strings and still ignore `<<` `>>`. Bare `% xref`, a string `xref`, a one-row xref table, and `/Type /XRef` do not raise the copy cap. A repeated id may exceed 8 copies only when a real xref n-row indexes that copy and the body stays within the short rev80 copies. Measured refusals before the history walk, on this machine, stayed under 131,072 KB: 2-byte and 5-byte hex pads 73,272–74,684 KB on `/v1/unredact`, `/v1/lift`, and `/v1/redact-locate`; 20 copies of a 100-byte body with `% xref` 64,500–64,512 KB; 50 copies of a 300-byte body with a one-row xref 66,328 KB; 80 copies of a 100-byte body with `/Type /XRef` 65,484–65,532 KB. These samples are the shapes that were measured. 3,000 MediaBox pages and 80 short revisions stay accepted.
 
+2026-12-17 correction: a backslash inside a page string was skipped, so `/Pad (\(\(\()`, `/Pad (\)\)\))`, and `/Pad (\\\\)` on 3,000 pages stayed under the 4,096 string cap and under 220 KiB. Each escape now counts its source bytes: the backslash, the escaped byte, an octal run, and a CR or LF line continuation. Measured refusals before the history walk, on this machine, stayed under 131,072 KB: those three pads 73,240–75,048 KB on `/v1/unredact`, `/v1/lift`, `/v1/redact-locate`, and `/v1/recover`. These are the shapes that were measured. 3,000 MediaBox pages and 80 short revisions stay accepted.
+
 Isolated counter: Worker `spectrallock-download-tracker`, project `spectrallock`,
 KV `SPECTRALLOCK_DOWNLOADS`. `totalKey` `spectrallock|__total__`. `/download`
 serves gzip from Worker assets (`private, no-store`). No 302 to GitHub.
