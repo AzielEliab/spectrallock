@@ -1820,3 +1820,124 @@ process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_c
             assert row["status"] == 413, (name, mode, row)
             assert row["refuse"] in {"SL-UNREDACT-LIMIT", "SL-RECOVER-LIMIT"}
             assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])
+
+
+def _hex_pages(count: int, nbytes: int) -> bytes:
+    hexed = b"AB" * nbytes
+    body = b"<< /Type /Page /Parent 2 0 R /Contents 1 0 R /Pad <" + hexed + b"> >>"
+    parts = [b"%PDF-1.4\n"]
+    for i in range(1, count + 1):
+        parts.append(f"{i} 0 obj\n".encode() + body + b"\nendobj\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def _dup_with_xref_spice(copies: int, size: int, spice: bytes) -> bytes:
+    body = b"<<" + (b"A" * size) + b">>"
+    parts = [b"%PDF-1.4\n"]
+    for _ in range(copies):
+        parts.append(b"1 0 obj\n" + body + b"\nendobj\n")
+        parts.append(spice)
+        if not spice.endswith(b"\n"):
+            parts.append(b"\n")
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def test_hex_pads_and_spoofed_xref_copies(tmp_path: Path) -> None:
+    """Hex pads and dummy xref tokens must not raise the memory caps.
+
+    pages3000 has no page strings. rev80's repeated bodies stay within the
+    short-copy limit and are indexed by real xref n-rows.
+    """
+    spices = {
+        "comment": b"% xref\n",
+        "minimal": b"xref\n0 1\n0000000000 65535 f \ntrailer\n<<>>\nstartxref\n0\n",
+        "fake-xref": b"9 0 obj\n<< /Type /XRef >>\nendobj\n",
+    }
+    shapes = {
+        "hex3000x2": _hex_pages(3000, 2),
+        "hex3000x5": _hex_pages(3000, 5),
+        "pages3000": _page_objects(3000),
+        "rev80": _incremental(80),
+    }
+    for spice, blob in spices.items():
+        for copies, size in ((20, 100), (50, 100), (50, 300), (80, 100)):
+            shapes[f"{spice}-{copies}x{size}"] = _dup_with_xref_spice(copies, size, blob)
+    folder = tmp_path / "spoof"
+    folder.mkdir()
+    for name, blob in shapes.items():
+        (folder / f"{name}.pdf").write_bytes(blob)
+    node = shutil.which("node")
+    assert node
+    budget_script = f"""
+import {{ readFileSync, readdirSync }} from "node:fs";
+import {{ pdfHistoryOverBudget }} from {json.dumps(str(OVERLAY))};
+const out = {{}};
+for (const name of readdirSync(process.argv[1])) {{
+  const bytes = new Uint8Array(readFileSync(process.argv[1] + "/" + name));
+  out[name] = pdfHistoryOverBudget(bytes);
+}}
+process.stdout.write(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", budget_script, str(folder)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-400:]
+    budgets = json.loads(proc.stdout)
+    assert budgets["pages3000.pdf"]["over"] is False
+    assert budgets["rev80.pdf"]["over"] is False
+    assert budgets["hex3000x2.pdf"]["reason"] == "page-bytes"
+    assert budgets["hex3000x5.pdf"]["reason"] == "page-bytes"
+    for name in shapes:
+        if name in {"pages3000", "rev80", "hex3000x2", "hex3000x5"}:
+            continue
+        assert budgets[f"{name}.pdf"]["reason"] == "repeated-id", (name, budgets[f"{name}.pdf"])
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    route_script = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const bytes = readFileSync(process.argv[1]);
+const mode = process.argv[2];
+const b64 = Buffer.from(bytes).toString("base64");
+const res = await worker.fetch(new Request("https://spectrallock.test" + mode, {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: JSON.stringify({{ b64, op: "locate", filename: "shape.pdf" }}),
+}}), {{}});
+const data = JSON.parse(await res.text());
+process.stdout.write(JSON.stringify({{ status: res.status, refuse: data.refuse_code || "", hwm: hwm() }}));
+"""
+    routes = {
+        "hex3000x2": ["/v1/unredact", "/v1/lift", "/v1/redact-locate"],
+        "hex3000x5": ["/v1/unredact", "/v1/lift", "/v1/redact-locate"],
+        "comment-20x100": ["/v1/unredact"],
+        "minimal-50x300": ["/v1/unredact"],
+        "fake-xref-80x100": ["/v1/unredact", "/v1/lift"],
+        "pages3000": ["/v1/unredact"],
+        "rev80": ["/v1/unredact", "/v1/lift"],
+    }
+    for name, modes in routes.items():
+        for mode in modes:
+            proc = subprocess.run(
+                [node, "--no-warnings", "--input-type=module", "-e", route_script, str(folder / f"{name}.pdf"), mode],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            assert proc.returncode == 0, (name, mode, proc.stderr[-400:])
+            row = json.loads(proc.stdout)
+            if name in {"pages3000", "rev80"}:
+                assert row["status"] == 200, (name, mode, row)
+            else:
+                assert row["status"] == 413, (name, mode, row)
+                assert row["refuse"] == "SL-UNREDACT-LIMIT"
+            assert row["hwm"] < 128 * 1024, (name, mode, row["hwm"])

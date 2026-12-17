@@ -83,9 +83,12 @@ export const MAX_CONTENTS_DEPTH = 32;
 // Sum of /Type /Page body bytes. The 3,000-page MediaBox fixture is 219,000
 // bytes and stays accepted. A 20-byte /Pad and no MediaBox is 231,000.
 export const MAX_PAGE_BODY_BYTES = 220 * 1024;
-// Literal bytes inside page objects. A 10-byte /Pad on 3,000 pages is 30,000
-// and crossed the isolate while the body sum stayed under the cap above.
+// Literal (...) and hex <...> bytes inside page objects, not << >>.
+// A 2-byte hex /Pad on 3,000 pages is 12,000 hex digits and crossed the isolate.
 export const MAX_PAGE_LITERAL_BYTES = 4096;
+// A repeated id may be larger than 8 copies only when each copy is indexed by
+// a real xref n-row and the body stays this small. rev80's longest copy is 53.
+export const MAX_REPEATED_BODY = 64;
 // Pages and streams together. 1,000 + 1,000 and 1,749 + 1,750 crossed the
 // isolate; the old 3,500 sum did not count stream payload. One unit is added
 // per 4 KiB of stream payload so a 400-byte stream weighs more than a dot.
@@ -1463,25 +1466,147 @@ function readDictN(u8, start, end) {
 }
 
 function literalBytesIn(u8, start, end) {
+  // ( ... ) literals and < ... > hex strings. << and >> are dictionary markers.
   let total = 0;
   for (let i = start; i < end; i++) {
-    if (u8[i] !== 40) continue;
-    if (i > start && u8[i - 1] === 92) continue;
-    let depth = 1;
-    let j = i + 1;
-    while (j < end && depth > 0) {
-      if (u8[j] === 92 && j + 1 < end) {
-        j += 2;
-        continue;
+    if (u8[i] === 40) {
+      if (i > start && u8[i - 1] === 92) continue;
+      let depth = 1;
+      let j = i + 1;
+      while (j < end && depth > 0) {
+        if (u8[j] === 92 && j + 1 < end) {
+          j += 2;
+          continue;
+        }
+        if (u8[j] === 40) depth += 1;
+        else if (u8[j] === 41) depth -= 1;
+        if (depth > 0) total += 1;
+        j += 1;
       }
-      if (u8[j] === 40) depth += 1;
-      else if (u8[j] === 41) depth -= 1;
-      if (depth > 0) total += 1;
+      i = j - 1;
+      continue;
+    }
+    if (u8[i] !== 60) continue;
+    if (i + 1 < end && u8[i + 1] === 60) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < end && u8[j] !== 62) {
+      total += 1;
       j += 1;
     }
-    i = j - 1;
+    i = j;
   }
   return total;
+}
+
+function canonicalIdString(n) {
+  return String(n);
+}
+
+function collectIndexedOffsets(u8) {
+  // n-row offsets from xref tables that are not comments, strings, or streams.
+  // A bare % xref, a "(xref)" string, or /Type /XRef does not index an object.
+  const hits = new Set();
+  const n = u8.length;
+  let i = 0;
+  let inComment = false;
+  let inString = false;
+  let stringDepth = 0;
+  let inStream = false;
+  while (i < n) {
+    const b = u8[i];
+    if (inComment) {
+      if (b === 10 || b === 13) inComment = false;
+      i += 1;
+      continue;
+    }
+    if (inString) {
+      if (b === 92 && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (b === 40) stringDepth += 1;
+      else if (b === 41) {
+        stringDepth -= 1;
+        if (stringDepth <= 0) inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (inStream) {
+      if (startsWithAscii(u8, i, "endstream")) {
+        inStream = false;
+        i += 9;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (b === 37) {
+      inComment = true;
+      i += 1;
+      continue;
+    }
+    if (b === 40) {
+      inString = true;
+      stringDepth = 1;
+      i += 1;
+      continue;
+    }
+    if (startsWithAscii(u8, i, "stream")) {
+      const endWord = i >= 3 && u8[i - 3] === 101 && u8[i - 2] === 110 && u8[i - 1] === 100;
+      if (!endWord) {
+        let p = i + 6;
+        if (p < n && u8[p] === 32) p += 1;
+        if (p < n && (u8[p] === 10 || u8[p] === 13)) {
+          inStream = true;
+          i = p + 1;
+          if (u8[p] === 13 && i < n && u8[i] === 10) i += 1;
+          continue;
+        }
+      }
+    }
+    if (startsWithAscii(u8, i, "xref") && !(i >= 5 && startsWithAscii(u8, i - 5, "start"))) {
+      const trailer = findAscii(u8, "trailer", i + 4);
+      if (trailer > i) {
+        let p = i + 4;
+        while (p < trailer) {
+          while (p < trailer && isJsSpaceByte(u8[p])) p += 1;
+          if (p >= trailer) break;
+          const first = readUint(u8, p, trailer);
+          if (!first.digits) break;
+          p = first.p;
+          if (p >= trailer || !isJsSpaceByte(u8[p])) break;
+          while (p < trailer && isJsSpaceByte(u8[p])) p += 1;
+          const count = readUint(u8, p, trailer);
+          if (!count.digits) break;
+          p = count.p;
+          let id = first.n;
+          for (let row = 0; row < count.n && p < trailer; row += 1) {
+            while (p < trailer && isJsSpaceByte(u8[p])) p += 1;
+            const off = readUint(u8, p, trailer);
+            if (!off.digits) break;
+            p = off.p;
+            while (p < trailer && isJsSpaceByte(u8[p])) p += 1;
+            const gen = readUint(u8, p, trailer);
+            if (!gen.digits) break;
+            p = gen.p;
+            while (p < trailer && isJsSpaceByte(u8[p])) p += 1;
+            const flag = p < trailer ? u8[p] : 0;
+            if (flag === 110) hits.add(canonicalIdString(id) + ":" + off.n);
+            id += 1;
+            while (p < trailer && u8[p] !== 10 && u8[p] !== 13) p += 1;
+          }
+        }
+      }
+      i += 4;
+      continue;
+    }
+    i += 1;
+  }
+  return hits;
 }
 
 function countEof(u8) {
@@ -1781,9 +1906,9 @@ export function pdfHistoryShape(u8) {
   const pageIds = [];
   const followOf = new Map();
   const copiesOf = new Map();
-  let maxCopies = 0;
   let maxMemberCopies = 1;
   let pageLiteralBytes = 0;
+  const indexedOffsets = collectIndexedOffsets(u8);
   const n = u8.length;
   for (let i = 2; i < n; i++) {
     if (u8[i - 2] !== 111 || u8[i - 1] !== 98 || u8[i] !== 106) continue;
@@ -1808,14 +1933,17 @@ export function pdfHistoryShape(u8) {
       if (ch === 48 && idKey.length === 0 && d < idEnd) continue;
       idKey += String.fromCharCode(ch);
     }
-    const seenCopies = (copiesOf.get(idKey) || 0) + 1;
-    copiesOf.set(idKey, seenCopies);
-    if (seenCopies > maxCopies) maxCopies = seenCopies;
     const bodyStart = i + 1;
     const endRel = findAscii(u8, "endobj", bodyStart);
     const bodyEnd = endRel < 0 ? n : endRel;
     const streamAt = firstStreamAt(u8, bodyStart, bodyEnd);
     if (streamAt >= 0) shape.streams += 1;
+    const rec = copiesOf.get(idKey) || { copies: 0, maxBody: 0, indexed: 0 };
+    rec.copies += 1;
+    const bodyLen = Math.max(0, bodyEnd - bodyStart);
+    if (bodyLen > rec.maxBody) rec.maxBody = bodyLen;
+    if (indexedOffsets.has(idKey + ":" + (p + 1))) rec.indexed += 1;
+    copiesOf.set(idKey, rec);
     const contentsTarget = firstRefAfter(u8, bodyStart, bodyEnd, "Contents");
     if (contentsTarget) contentsOf.set(idVal, contentsTarget);
     const followedIds = collectFollowTargets(u8, bodyStart, bodyEnd);
@@ -1890,11 +2018,17 @@ export function pdfHistoryShape(u8) {
     shape.over = "revision-bytes";
     return shape;
   }
-  // %%EOF alone is not an incremental revision. Only a classic xref table
-  // or a /Type /XRef object raises the number of copies one id may have.
-  const structuralRevisions = classicCount + shape.xrefStreams;
-  const copyCap = Math.max(MAX_ONE_REVISION_COPIES, structuralRevisions);
-  if (maxCopies > copyCap || maxMemberCopies > copyCap) {
+  // A raw "xref" token, a "% xref" comment, a string, or /Type /XRef does not
+  // raise the copy cap. Only an n-row in a real xref table indexes that copy.
+  // Bodies longer than the short rev80 copies are refused even when indexed.
+  for (const rec of copiesOf.values()) {
+    const cap = Math.max(MAX_ONE_REVISION_COPIES, rec.indexed);
+    if (rec.copies > cap || (rec.copies > MAX_ONE_REVISION_COPIES && rec.maxBody > MAX_REPEATED_BODY)) {
+      shape.over = "repeated-id";
+      return shape;
+    }
+  }
+  if (maxMemberCopies > MAX_ONE_REVISION_COPIES) {
     shape.over = "repeated-id";
     return shape;
   }
