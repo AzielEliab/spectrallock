@@ -258,7 +258,7 @@ def test_worker_decode_png_refuses_header_before_inflate() -> None:
     small = list(_tiny_png())
     script = f"""
 import {{ decodePng, MAX_IMAGE_PIXELS }} from {json.dumps(str(OVERLAY))};
-if (MAX_IMAGE_PIXELS !== 40000000) throw new Error("cap " + MAX_IMAGE_PIXELS);
+if (MAX_IMAGE_PIXELS !== 2000000) throw new Error("cap " + MAX_IMAGE_PIXELS);
 const bomb = Uint8Array.from({json.dumps(bomb)});
 const small = Uint8Array.from({json.dumps(small)});
 let message = "";

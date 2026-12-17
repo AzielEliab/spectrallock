@@ -19,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import io
 import re
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +29,12 @@ from spectrallock.debug import debug
 from spectrallock.engine import (
     INJECT_NOTE,
     LIMITATION,
+    InflateCapExceeded,
     _over_pixel_cap,
     equalize,
     finite01,
     gate_gray,
+    inflate_capped,
     is_achromatic,
     luminance,
     png_bytes,
@@ -295,12 +296,7 @@ def _extract_pdf_strings(blob: bytes) -> list[str]:
 
 
 def _inflate_stream(data: bytes) -> bytes | None:
-    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS, zlib.MAX_WBITS | 16):
-        try:
-            return zlib.decompress(data, wbits)
-        except zlib.error:
-            continue
-    return None
+    return inflate_capped(data)
 
 
 def _stream_payload(obj_body: bytes) -> tuple[bytes | None, str | None]:
@@ -325,7 +321,10 @@ def _stream_payload(obj_body: bytes) -> tuple[bytes | None, str | None]:
     if fm:
         filt = fm.group(1).decode("ascii", errors="replace")
     if filt in {"FlateDecode", "Fl"}:
-        inflated = _inflate_stream(payload)
+        try:
+            inflated = _inflate_stream(payload)
+        except InflateCapExceeded:
+            return None, filt
         return (inflated if inflated is not None else payload), filt
     return payload, filt
 
@@ -616,8 +615,13 @@ def locate_png_chunks(data: bytes) -> dict[str, Any]:
                 nul = chunk.find(b"\x00")
                 key = chunk[:nul].decode("latin-1", errors="replace") if nul >= 0 else "zTXt"
                 payload = chunk[nul + 2 :] if nul >= 0 else chunk
-                inflated = _inflate_stream(payload) or payload
-                text = f"{key}={inflated.decode('latin-1', errors='replace')}"
+                try:
+                    inflated = _inflate_stream(payload)
+                except InflateCapExceeded:
+                    text = f"{key}=<zlib output over the inflate cap>"
+                else:
+                    raw_text = inflated if inflated is not None else payload
+                    text = f"{key}={raw_text.decode('latin-1', errors='replace')}"
             else:
                 text = chunk.replace(b"\x00", b" ").decode("utf-8", errors="replace")
             preview = _printable_preview(text)
