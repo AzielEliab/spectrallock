@@ -64,7 +64,25 @@ export const MAX_PDF_STREAMS = 4000;
 // Each %%EOF / classic xref is one incremental revision. 80 revisions stayed
 // near 107 MB on POST /v1/unredact. 100 reached about 118 MB. 200 are refused
 // before the revision graph is built, which also bounds the response.
+// 2026-12-17 correction: /Type /XRef objects and lowercase %%eof count too.
 export const MAX_PDF_REVISIONS = 80;
+// revisions * objects. 80 short revisions of a 4-id file stay under the isolate.
+// 80 revisions with hundreds of objects cross it.
+export const MAX_REV_OBJECT_PRODUCT = 20000;
+// revisions * file length. 80 revisions of a few dozen KB stay under.
+// 80 revisions of a few hundred KB cross the isolate.
+export const MAX_REV_BYTE_PRODUCT = 5_000_000;
+// Declared classic xref rows, summed across tables. A 20,000-row table
+// and a 70,000-row table recopied per revision both pass 128 MB.
+export const MAX_XREF_ROWS = 4096;
+// Follow refs (/Contents, /Font, and other N N R marks) on page objects.
+export const MAX_FOLLOW_REFS_PER_PAGE = 128;
+export const MAX_FOLLOW_REFS = 8192;
+export const MAX_CONTENTS_DEPTH = 32;
+// Sum of /Type /Page body bytes. The 3,000-page route fixture is about 240 KB.
+// Padded page bodies of the same count cross the isolate.
+export const MAX_PAGE_BODY_BYTES = 320 * 1024;
+export const PDF_STREAM_TOO_BIG = "That PDF stream is too big to open safely.";
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -631,7 +649,7 @@ function chunk(type, data) {
   return concat([u32be(data.length), t, data, u32be(crc)]);
 }
 
-async function inflate(u8, maxOut, format = "deflate") {
+async function inflate(u8, maxOut, format = "deflate", tooBigMessage = "That picture is too big to open safely.") {
   // Read while writing. Waiting for write() to finish before reading the
   // output deadlocks once the decompressed bytes fill the pipe.
   const ds = new DecompressionStream(format);
@@ -654,7 +672,7 @@ async function inflate(u8, maxOut, format = "deflate") {
       if (done) break;
       total += value.byteLength;
       if (maxOut != null && total > maxOut) {
-        const err = new Error("That picture is too big to open safely.");
+        const err = new Error(tooBigMessage);
         try { await reader.cancel(err); } catch { /* already closed */ }
         try { await writer.abort(err); } catch { /* already closed */ }
         throw err;
@@ -1412,13 +1430,138 @@ function readDictN(u8, start, end) {
   return 0;
 }
 
+function countEof(u8) {
+  let total = 0;
+  let from = 0;
+  while (from < u8.length) {
+    const upper = findAscii(u8, "%%EOF", from);
+    const lower = findAscii(u8, "%%eof", from);
+    const at = upper < 0 ? lower : lower < 0 ? upper : Math.min(upper, lower);
+    if (at < 0) break;
+    total += 1;
+    from = at + 5;
+    if (total > MAX_PDF_REVISIONS) break;
+  }
+  return total;
+}
+
+function startsWithAscii(u8, p, needle) {
+  if (p < 0 || p + needle.length > u8.length) return false;
+  for (let j = 0; j < needle.length; j++) {
+    if (u8[p + j] !== needle.charCodeAt(j)) return false;
+  }
+  return true;
+}
+
+function countDeclaredXrefRows(u8) {
+  let total = 0;
+  let from = 0;
+  while (from < u8.length) {
+    const at = findAscii(u8, "xref", from);
+    if (at < 0) break;
+    const start = at >= 5
+      && u8[at - 5] === 115 && u8[at - 4] === 116 && u8[at - 3] === 97
+      && u8[at - 2] === 114 && u8[at - 1] === 116;
+    from = at + 4;
+    if (start) continue;
+    let p = from;
+    while (p < u8.length) {
+      while (p < u8.length && isJsSpaceByte(u8[p])) p += 1;
+      if (startsWithAscii(u8, p, "trailer") || startsWithAscii(u8, p, "startxref")) break;
+      let digits = 0;
+      while (p < u8.length && u8[p] >= 48 && u8[p] <= 57) {
+        digits += 1;
+        p += 1;
+      }
+      if (!digits) break;
+      while (p < u8.length && u8[p] === 32) p += 1;
+      let count = 0;
+      let countDigits = 0;
+      while (p < u8.length && u8[p] >= 48 && u8[p] <= 57) {
+        count = count * 10 + (u8[p] - 48);
+        countDigits += 1;
+        p += 1;
+        if (countDigits > 9) break;
+      }
+      if (!countDigits) break;
+      let q = p;
+      while (q < u8.length && u8[q] === 32) q += 1;
+      if (q < u8.length && (u8[q] === 10 || u8[q] === 13)) {
+        total += count;
+        if (total > MAX_XREF_ROWS) return total;
+        p = q;
+        continue;
+      }
+      while (p < u8.length && u8[p] !== 10 && u8[p] !== 13) p += 1;
+    }
+  }
+  return total;
+}
+
+function countRRefs(u8, start, end) {
+  let count = 0;
+  for (let i = start; i < end; i++) {
+    if (u8[i] !== 82) continue;
+    const prev = i > start ? u8[i - 1] : 0;
+    const next = i + 1 < end ? u8[i + 1] : 32;
+    if (!isJsSpaceByte(prev) || isWordByte(next)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+function firstRefAfter(u8, start, end, key) {
+  const at = findAsciiBefore(u8, "/" + key, start, end);
+  if (at < 0) return 0;
+  let p = at + key.length + 1;
+  while (p < end && isJsSpaceByte(u8[p])) p += 1;
+  let n = 0;
+  let digits = 0;
+  while (p < end && u8[p] >= 48 && u8[p] <= 57) {
+    n = n * 10 + (u8[p] - 48);
+    digits += 1;
+    p += 1;
+    if (digits > 9) break;
+  }
+  return digits ? n : 0;
+}
+
+function chainDepth(links, starts) {
+  let maxDepth = 0;
+  for (const start of starts) {
+    let depth = 0;
+    let cur = links.get(start);
+    const seen = new Set([start]);
+    while (cur && depth <= MAX_CONTENTS_DEPTH + 1) {
+      depth += 1;
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      cur = links.get(cur);
+    }
+    if (depth > maxDepth) maxDepth = depth;
+  }
+  return maxDepth;
+}
+
 export function pdfHistoryShape(u8) {
-  const revisions = Math.max(countMarker(u8, "%%EOF"), countClassicXrefs(u8));
-  const shape = { objects: 0, pages: 0, streams: 0, members: 0, revisions, over: "" };
+  const eofCount = countEof(u8);
+  const classicCount = countClassicXrefs(u8);
+  const revisions = Math.max(eofCount, classicCount);
+  const shape = {
+    objects: 0, pages: 0, streams: 0, members: 0, revisions,
+    xrefRows: 0, followRefs: 0, pageBytes: 0, contentsDepth: 0, xrefStreams: 0, over: "",
+  };
+  shape.xrefRows = countDeclaredXrefRows(u8);
+  if (shape.xrefRows > MAX_XREF_ROWS) {
+    shape.over = "xref-rows";
+    return shape;
+  }
   if (revisions > MAX_PDF_REVISIONS) {
     shape.over = "revision-count";
     return shape;
   }
+  const contentsOf = new Map();
+  const pageIds = [];
   const n = u8.length;
   for (let i = 2; i < n; i++) {
     if (u8[i - 2] !== 111 || u8[i - 1] !== 98 || u8[i] !== 106) continue;
@@ -1434,14 +1577,33 @@ export function pdfHistoryShape(u8) {
     while (p >= 0 && u8[p] >= 48 && u8[p] <= 57) p -= 1;
     if (p === idEnd) continue;
     if (p >= 0 && u8[p] >= 48 && u8[p] <= 57) continue;
+    let idVal = 0;
+    for (let d = p + 1; d <= idEnd && idVal < 1e7; d++) idVal = idVal * 10 + (u8[d] - 48);
     const bodyStart = i + 1;
     const endRel = findAscii(u8, "endobj", bodyStart);
     const bodyEnd = endRel < 0 ? n : endRel;
     const streamAt = firstStreamAt(u8, bodyStart, bodyEnd);
     if (streamAt >= 0) shape.streams += 1;
-    if (bodyHasType(u8, bodyStart, bodyEnd, "Page")) shape.pages += 1;
-    if (streamAt >= 0 && bodyHasType(u8, bodyStart, streamAt, "ObjStm")) {
-      shape.members += readDictN(u8, bodyStart, streamAt);
+    const contentsTarget = firstRefAfter(u8, bodyStart, bodyEnd, "Contents");
+    if (contentsTarget) contentsOf.set(idVal, contentsTarget);
+    if (bodyHasType(u8, bodyStart, bodyEnd, "Page")) {
+      shape.pages += 1;
+      shape.pageBytes += Math.max(0, bodyEnd - bodyStart);
+      pageIds.push(idVal);
+      const refs = countRRefs(u8, bodyStart, bodyEnd);
+      shape.followRefs += refs;
+      if (refs > MAX_FOLLOW_REFS_PER_PAGE || shape.followRefs > MAX_FOLLOW_REFS) {
+        shape.over = "follow-refs";
+        return shape;
+      }
+      if (shape.pageBytes > MAX_PAGE_BODY_BYTES) {
+        shape.over = "page-bytes";
+        return shape;
+      }
+    }
+    if (bodyHasType(u8, bodyStart, bodyEnd, "XRef")) shape.xrefStreams += 1;
+    if (streamAt >= 0 && bodyHasType(u8, bodyStart, bodyEnd, "ObjStm")) {
+      shape.members += readDictN(u8, bodyStart, bodyEnd);
     }
     shape.objects += 1;
     if (shape.objects > MAX_PDF_OBJECTS) {
@@ -1460,7 +1622,34 @@ export function pdfHistoryShape(u8) {
       shape.over = "objstm";
       return shape;
     }
+    if (shape.xrefStreams > MAX_PDF_REVISIONS) {
+      shape.revisions = Math.max(shape.revisions, shape.xrefStreams);
+      shape.over = "revision-count";
+      return shape;
+    }
     i += 2;
+  }
+  shape.revisions = Math.max(eofCount, classicCount + shape.xrefStreams);
+  shape.contentsDepth = chainDepth(contentsOf, pageIds);
+  if (shape.revisions > MAX_PDF_REVISIONS) {
+    shape.over = "revision-count";
+    return shape;
+  }
+  if (shape.revisions * shape.objects > MAX_REV_OBJECT_PRODUCT) {
+    shape.over = "revision-product";
+    return shape;
+  }
+  if (shape.revisions > 1 && shape.revisions * u8.length > MAX_REV_BYTE_PRODUCT) {
+    shape.over = "revision-bytes";
+    return shape;
+  }
+  if (shape.pages > 0 && shape.streams > 0 && shape.pages + shape.streams > 3500) {
+    shape.over = "page-streams";
+    return shape;
+  }
+  if (shape.contentsDepth > MAX_CONTENTS_DEPTH) {
+    shape.over = "contents-depth";
+    return shape;
   }
   return shape;
 }
@@ -1821,6 +2010,9 @@ export async function unredactFromB64(b64, extras = {}) {
   const isPdf = bytesToLatin(u8.subarray(0, 5)) === "%PDF-";
   if (isPdf) {
     const hist = await locatePdfHistory(u8);
+    if (hist && hist.refuse_code === REFUSE_HISTORY) {
+      return { error: PDF_HISTORY_TOO_BIG, refuse_code: REFUSE_HISTORY, stop: true, advisory: UNREDACT_NOTE };
+    }
     base.text_layer = hist.text_layer;
     base.metadata_hits = hist.metadata_hits;
     base.attachments = hist.attachments;
@@ -1954,7 +2146,7 @@ export async function inflateBytes(u8) {
   if (typeof DecompressionStream !== "function") return null;
   for (const enc of ["deflate", "deflate-raw"]) {
     try {
-      return await inflate(u8, MAX_INFLATE_BYTES, enc);
+      return await inflate(u8, MAX_INFLATE_BYTES, enc, PDF_STREAM_TOO_BIG);
     } catch (err) {
       const message = String(err && err.message || err);
       if (message.includes("too big")) throw err;
@@ -2147,6 +2339,7 @@ function parseClassicXrefsJs(text) {
       if (!hm) break;
       const first = Number(hm[1]);
       const count = Number(hm[2]);
+      if (count > MAX_XREF_ROWS) throw new Error(PDF_HISTORY_TOO_BIG);
       pos += hm[0].length;
       for (let i = 0; i < count; i += 1) {
         while (pos < text.length && /[\r\n]/.test(text[pos])) pos += 1;
@@ -2321,10 +2514,12 @@ export async function buildRevisionGraph(u8, objects = [], { hosted = true } = {
   const cumulative = {};
   const snapshots = [];
   const nodes = [];
+  if (chain.length > MAX_PDF_REVISIONS) throw new Error(PDF_HISTORY_TOO_BIG);
   for (let i = 0; i < chain.length; i += 1) {
     const rev = chain[i];
     for (const item of rev.freed || []) delete cumulative[item.id];
     for (const [oid, meta] of Object.entries(rev.live || {})) cumulative[Number(oid)] = { ...meta };
+    if (Object.keys(cumulative).length > MAX_XREF_ROWS) throw new Error(PDF_HISTORY_TOO_BIG);
     const snap = {};
     for (const [k, v] of Object.entries(cumulative)) snap[Number(k)] = { ...v };
     snapshots.push(snap);
@@ -2666,8 +2861,12 @@ export async function locatePdfHistory(u8) {
     for (const k of followKeys) graph[k] = [];
     const followed = [];
     const seen = new Set();
-    const walk = (obj, via) => {
-      if (!obj) return;
+    const walk = (obj, via, depth = 0) => {
+      if (!obj || walk.over) return;
+      if (depth > MAX_CONTENTS_DEPTH || followed.length >= MAX_FOLLOW_REFS_PER_PAGE) {
+        walk.over = true;
+        return;
+      }
       const key = obj.id + ":" + obj.offset + ":" + via;
       if (seen.has(key)) return;
       seen.add(key);
@@ -2677,19 +2876,31 @@ export async function locatePdfHistory(u8) {
         const rx = new RegExp("/" + k + "\\s+(\\d+)\\s+(\\d+)\\s+R", "g");
         let rm;
         while ((rm = rx.exec(obj.body))) {
+          if (walk.over) return;
           const childs = objects.filter((o) => o.id === Number(rm[1]));
-          for (const child of childs) walk(child, k);
+          for (const child of childs) walk(child, k, depth + 1);
         }
         const nest = obj.body.match(new RegExp("/" + k + "\\s*<<([^>]*)>>"));
         if (nest) {
           const refs = [...nest[1].matchAll(/(\d+)\s+(\d+)\s+R/g)];
           for (const r of refs) {
-            for (const child of objects.filter((o) => o.id === Number(r[1]))) walk(child, k);
+            if (walk.over) return;
+            for (const child of objects.filter((o) => o.id === Number(r[1]))) walk(child, k, depth + 1);
           }
         }
       }
     };
     walk(page, "Page");
+    if (walk.over) {
+      return {
+        ...empty,
+        is_pdf: true,
+        error: PDF_HISTORY_TOO_BIG,
+        refuse_code: REFUSE_HISTORY,
+        stop: true,
+        note: PDF_HISTORY_TOO_BIG,
+      };
+    }
     const fonts = fontsFor(page.body);
     const resolver = (name) => fonts[name] || { tounicode: {} };
     const contentIds = [...page.body.matchAll(/\/Contents\s+(\d+)\s+(\d+)\s+R/g)].map((x) => Number(x[1]));
@@ -2875,6 +3086,23 @@ export async function locatePdfHistory(u8) {
     if (acro) extraFollow.push({ via: "AcroForm", object_id: `${acro[1]} ${acro[2]}`, invented: false });
   }
 
+  let revisionGraph;
+  try {
+    revisionGraph = await buildRevisionGraph(u8, objects, { hosted: true });
+  } catch (err) {
+    if (String(err && err.message || err).includes("too big")) {
+      return {
+        ...empty,
+        is_pdf: true,
+        error: PDF_HISTORY_TOO_BIG,
+        refuse_code: REFUSE_HISTORY,
+        stop: true,
+        note: PDF_HISTORY_TOO_BIG,
+      };
+    }
+    throw err;
+  }
+
   return {
     ...base,
     is_pdf: true,
@@ -2901,7 +3129,7 @@ export async function locatePdfHistory(u8) {
     page_geometry: page_revisions.map((p) => ({ page_object: p.page_object, invented: false })),
     object_ids_replaced: revision_compare.map((c) => ({ old: c.old_object, new: c.new_object })),
     extra_catalog_follow: extraFollow,
-    revision_graph: await buildRevisionGraph(u8, objects, { hosted: true }),
+    revision_graph: revisionGraph,
     guessed_letters: false,
     heatmap_is_transcript: false,
     forensic_certification: false,

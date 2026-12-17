@@ -287,6 +287,8 @@ flutter run
 
 2026-12-17 correction: 6,000 small objects exceeded the isolate, so the accepted history boundary is 4,000 objects, 4,000 streams, 3,000 `/Type /Page` objects, and 80 incremental revisions. ObjStm `/N` members count toward the object budget. Chunked uploads are counted while they are read and refused once the body passes 4,008,192 bytes.
 
+2026-12-17 correction: those individual caps stay. History also refuses revisions times objects over 20,000, revisions times file length over 5,000,000, page bodies over 320 KiB, pages plus streams over 3,500, classic xref rows over 4,096, more than 128 follow references on a page, and a `/Contents` chain deeper than 32. `/Type /XRef` and lowercase `%%eof` count as revisions. ObjStm `/N` in the stream data counts. A deep contents chain answers HTTP 413. A PDF stream over the inflate cap says "That PDF stream is too big to open safely."
+
 Isolated counter: Worker `spectrallock-download-tracker`, project `spectrallock`,
 KV `SPECTRALLOCK_DOWNLOADS`. `totalKey` `spectrallock|__total__`. `/download`
 serves gzip from Worker assets (`private, no-store`). No 302 to GitHub.
