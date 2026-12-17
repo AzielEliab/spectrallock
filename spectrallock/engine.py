@@ -163,6 +163,9 @@ PLAIN_NOT_IMAGE = "That file is not a picture. Use a PNG or JPEG photo."
 # 2_000_000 pixels keeps a full-budget decode under the 128 MB Workers isolate.
 # Measured on a 2000×1000 RGB PNG (VmHWM): load_rgb_bytes 145,116 KB,
 # unredact._load_any_rgb 145,120 KB, hosted decodePng 105,732 KB.
+# 2026-12-17: those Python figures are one local sample. A later sample on this
+# machine ranged 144,060–149,816 KB in load_rgb_bytes and 144,072–144,200 KB
+# in unredact. Noise of the same size was about 150,000 KB. See IMAGE_MEMORY_NOTE.
 MAX_IMAGE_PIXELS = 2_000_000
 MAX_IMAGE_SIDE = 16_384
 # PDF Flate, PNG zTXt, and gzip members stop after this many output bytes.
@@ -174,7 +177,13 @@ IMAGE_MEMORY_NOTE = (
     "A 2000 by 1000 RGB picture fills that budget and is still decoded in full. "
     "Measured peak RSS for that picture is 145,116 KB in load_rgb_bytes, "
     "145,120 KB in unredact, and 105,732 KB in the hosted PNG decoder. "
-    "The hosted decoder stays under the 128 MB Workers isolate limit."
+    "The hosted decoder stays under the 128 MB Workers isolate limit. "
+    "2026-12-17: the 145,116 KB and 145,120 KB figures are one local sample of a flat picture. "
+    "A later sample of that same flat 2000 by 1000 RGB PNG measured "
+    "144,060–149,816 KB in load_rgb_bytes and 144,072–144,200 KB in unredact. "
+    "A noise picture of the same size measured 149,952–150,108 KB in load_rgb_bytes "
+    "and 149,952–150,108 KB in unredact. Peak RSS depends on pixel content and on the machine. "
+    "The 128 MB Workers isolate limit in this note is the hosted decoder."
 )
 
 ROSETTA_WEIGHTS = {"zero": 0.40, "tazel": 0.35, "vyrn": 0.25}

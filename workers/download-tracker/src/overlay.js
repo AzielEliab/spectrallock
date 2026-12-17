@@ -40,6 +40,13 @@ export const MAX_SIDE = 256;
 export const MAX_IMAGE_PIXELS = 2000000;
 export const MAX_IMAGE_SIDE = 16384;
 export const MAX_INFLATE_BYTES = 16 * 1024 * 1024;
+// Sum of stream payloads hosted PDF history will copy.
+// unredactFromB64 of a 2 MiB stream stayed near 92 MB RSS. A 4 MiB stream
+// reached about 138 MB, over the 128 MB isolate (131,072 KB).
+export const MAX_PDF_HISTORY_BYTES = 2 * 1024 * 1024;
+// PDF wrappers around a full stream budget (objects, xref, trailer).
+export const PDF_HISTORY_WRAPPER_SLACK = 64 * 1024;
+export const PDF_HISTORY_TOO_BIG = "That PDF history is too big to open safely.";
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -1060,6 +1067,7 @@ export async function pigmentFromB64(b64, extras = {}) {
 }
 
 export const REFUSE_OPAQUE = "SL-UNREDACT-OPAQUE";
+export const REFUSE_HISTORY = "SL-UNREDACT-LIMIT";
 export const UNREDACT_OPS = ["locate", "lift", "recover", "refuse"];
 export const UNREDACT_FAMILY = ["unredact", "lift", "redact-locate"];
 export const DEEP_CAPABILITIES = [
@@ -1179,15 +1187,103 @@ function extractPdfStrings(text) {
 }
 
 function bytesToLatin(u8) {
-  let s = "";
-  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-  return s;
+  // One-character appends build a rope. A 1.5 MB PDF then peaked near 210 MB
+  // in unredactFromB64, over the 128 MB isolate. 8 KiB slices stay Latin-1
+  // and match String.fromCharCode byte for byte, including 0x80–0xFF.
+  const CHUNK = 8192;
+  if (u8.length <= CHUNK) return String.fromCharCode.apply(null, u8);
+  const parts = new Array(Math.ceil(u8.length / CHUNK));
+  for (let p = 0, i = 0; i < u8.length; i += CHUNK, p++) {
+    parts[p] = String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + CHUNK, u8.length)));
+  }
+  return parts.join("");
+}
+
+function findAscii(u8, needle, from) {
+  const n = needle.length;
+  const end = u8.length - n;
+  for (let i = from; i <= end; i++) {
+    let ok = true;
+    for (let j = 0; j < n; j++) {
+      if (u8[i + j] !== needle.charCodeAt(j)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+export function pdfHistoryStreamBytes(u8) {
+  // Sum of bytes between stream\\n and endstream, minus one trailing newline.
+  // That is the slice locatePdfHistory copies. The scan does not copy payloads.
+  let total = 0;
+  let count = 0;
+  let from = 0;
+  while (from < u8.length) {
+    const at = findAscii(u8, "stream", from);
+    if (at < 0) break;
+    if (at >= 3 && u8[at - 3] === 101 && u8[at - 2] === 110 && u8[at - 1] === 100) {
+      from = at + 6;
+      continue;
+    }
+    let pos = at + 6;
+    if (pos < u8.length && u8[pos] === 13 && pos + 1 < u8.length && u8[pos + 1] === 10) pos += 2;
+    else if (pos < u8.length && u8[pos] === 10) pos += 1;
+    else {
+      from = at + 6;
+      continue;
+    }
+    const end = findAscii(u8, "endstream", pos);
+    if (end < 0) break;
+    let payloadEnd = end;
+    if (payloadEnd > pos && u8[payloadEnd - 1] === 10) {
+      payloadEnd -= 1;
+      if (payloadEnd > pos && u8[payloadEnd - 1] === 13) payloadEnd -= 1;
+    }
+    const len = payloadEnd - pos;
+    if (len > 0) {
+      total += len;
+      count += 1;
+    }
+    if (total > MAX_PDF_HISTORY_BYTES) return { total, count, over: true };
+    from = end + 9;
+  }
+  return { total, count, over: total > MAX_PDF_HISTORY_BYTES };
+}
+
+export function pdfHistoryOverBudget(u8) {
+  if (!u8 || u8.length > MAX_PDF_HISTORY_BYTES + PDF_HISTORY_WRAPPER_SLACK) {
+    return { over: true, total: 0, count: 0, reason: "pdf-length" };
+  }
+  const streams = pdfHistoryStreamBytes(u8);
+  if (streams.over || streams.total > MAX_PDF_HISTORY_BYTES) {
+    return { over: true, total: streams.total, count: streams.count, reason: "stream-sum" };
+  }
+  return { over: false, total: streams.total, count: streams.count, reason: "" };
 }
 
 export function locatePdfBytes(u8) {
   const head = bytesToLatin(u8.subarray(0, 5));
   if (head !== "%PDF-") {
     return { is_pdf: false, leftover_bytes: false, recovered: [], recovered_from: [], text_layer: [], metadata_hits: [], attachments: [], locations: [] };
+  }
+  if (pdfHistoryOverBudget(u8).over) {
+    return {
+      is_pdf: true,
+      leftover_bytes: false,
+      recovered: [],
+      recovered_from: [],
+      text_layer: [],
+      metadata_hits: [],
+      attachments: [],
+      locations: [],
+      error: PDF_HISTORY_TOO_BIG,
+      refuse_code: REFUSE_HISTORY,
+      stop: true,
+      note: PDF_HISTORY_TOO_BIG,
+    };
   }
   const text = bytesToLatin(u8);
   const eofCount = (text.match(/%%EOF/g) || []).length;
@@ -1443,6 +1539,13 @@ export function unredactFromBytes(u8, extras = {}) {
   const latinHead = bytesToLatin(u8.subarray(0, 5));
   if (latinHead === "%PDF-") {
     const scanned = locatePdfBytes(u8);
+    if (scanned.refuse_code === REFUSE_HISTORY) {
+      finding.refuse_code = REFUSE_HISTORY;
+      finding.stop = true;
+      finding.error = PDF_HISTORY_TOO_BIG;
+      finding.note = PDF_HISTORY_TOO_BIG;
+      return { finding, op };
+    }
     finding.text_layer = scanned.text_layer;
     finding.metadata_hits = scanned.metadata_hits;
     finding.attachments = scanned.attachments;
@@ -1474,6 +1577,9 @@ export async function unredactFromB64(b64, extras = {}) {
   const op = parseUnredactOp(extras.op || extras.verb || "locate");
   if (!op) return { error: "unknown unredact op", known: UNREDACT_OPS, advisory: UNREDACT_NOTE };
   const base = unredactFromBytes(u8, { op }).finding;
+  if (base.refuse_code === REFUSE_HISTORY) {
+    return { error: PDF_HISTORY_TOO_BIG, refuse_code: REFUSE_HISTORY, stop: true, advisory: UNREDACT_NOTE };
+  }
   base.op = op;
   const isPdf = bytesToLatin(u8.subarray(0, 5)) === "%PDF-";
   if (isPdf) {
@@ -1510,7 +1616,11 @@ export async function unredactFromB64(b64, extras = {}) {
       try {
         const twinU8 = typeof twinB64 === "string" ? b64ToBytes(twinB64) : twinB64;
         const twinHist = await locatePdfHistory(twinU8);
-        base.twin_diff = twinCompareHistory(hist, twinHist);
+        if (twinHist.refuse_code === REFUSE_HISTORY) {
+          base.twin_diff = { comparable: false, invented: false, note: PDF_HISTORY_TOO_BIG };
+        } else {
+          base.twin_diff = twinCompareHistory(hist, twinHist);
+        }
       } catch (err) {
         base.twin_diff = { comparable: false, invented: false, note: "Twin decode failed. Not guessed." };
       }
@@ -2188,6 +2298,16 @@ export async function locatePdfHistory(u8) {
     revision_graph: { revisions: [], edges: [], root_startxref: null, eof_offsets: [], invented: false },
   };
   if (head !== "%PDF-") return empty;
+  if (pdfHistoryOverBudget(u8).over) {
+    return {
+      ...empty,
+      is_pdf: true,
+      error: PDF_HISTORY_TOO_BIG,
+      refuse_code: REFUSE_HISTORY,
+      stop: true,
+      note: PDF_HISTORY_TOO_BIG,
+    };
+  }
   const text = bytesToLatin(u8);
   const base = locatePdfBytes(u8);
   const eofAt = text.lastIndexOf("%%EOF");
@@ -2707,6 +2827,12 @@ export async function recoverFromB64(b64, extras = {}) {
     env.refused.push({ code: "SL-RECOVER-UNSUPPORTED", note: "Parser unbound (SLOT).", invented: false });
     env.warnings.push("SLOT: parser not bound. Not advertised as LIVE.");
   }
+  if (det.kind === "pdf" && pdfHistoryOverBudget(u8).over) {
+    env.refuse_code = "SL-RECOVER-LIMIT";
+    env.refused.push({ code: "SL-RECOVER-LIMIT", note: PDF_HISTORY_TOO_BIG, invented: false });
+    env.note = PDF_HISTORY_TOO_BIG;
+    return env;
+  }
   const text = bytesToLatin(u8);
   if (SECRET_KEY_JS.test(text)) {
     env.secret_material_present = true;
@@ -2714,6 +2840,12 @@ export async function recoverFromB64(b64, extras = {}) {
   }
   if (det.kind === "pdf") {
     const hist = await locatePdfHistory(u8);
+    if (hist.refuse_code === REFUSE_HISTORY) {
+      env.refuse_code = "SL-RECOVER-LIMIT";
+      env.refused.push({ code: "SL-RECOVER-LIMIT", note: PDF_HISTORY_TOO_BIG, invented: false });
+      env.note = PDF_HISTORY_TOO_BIG;
+      return env;
+    }
     env.revision_graph = hist.revision_graph || env.revision_graph;
     env.revisions = (env.revision_graph.revisions || []);
     env.recovered = hist.recovered || [];

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 import shutil
@@ -88,6 +89,13 @@ def test_image_memory_note_states_the_budget() -> None:
     assert "105,732 KB" in IMAGE_MEMORY_NOTE
     assert "128 MB" in IMAGE_MEMORY_NOTE
     assert "still decoded" in IMAGE_MEMORY_NOTE
+    assert "2026-12-17" in IMAGE_MEMORY_NOTE
+    assert "local sample" in IMAGE_MEMORY_NOTE
+    assert "144,060–149,816 KB" in IMAGE_MEMORY_NOTE
+    assert "144,072–144,200 KB" in IMAGE_MEMORY_NOTE
+    assert "149,952–150,108 KB" in IMAGE_MEMORY_NOTE
+    assert "pixel content" in IMAGE_MEMORY_NOTE
+    assert "hosted decoder" in IMAGE_MEMORY_NOTE
 
 
 def test_side_cap_refuses_wide_header_before_decode(monkeypatch) -> None:
@@ -423,3 +431,182 @@ process.stdout.write("capped");
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "capped"
+
+
+def _pdf_with_payload(payload: bytes) -> bytes:
+    obj = (
+        b"1 0 obj\n<< /Filter /FlateDecode /Length "
+        + str(len(payload)).encode()
+        + b" >>\nstream\n"
+        + payload
+        + b"\nendstream\nendobj\n"
+    )
+    return b"%PDF-1.4\n" + obj + b"trailer\n<< >>\nstartxref\n0\n%%EOF\n"
+
+
+def _xorshift(seed: int, n: int) -> bytes:
+    x = (seed * 0x9E3779B1) & 0xFFFFFFFF
+    out = bytearray(n)
+    for j in range(n):
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        out[j] = x & 0xFF
+    return bytes(out)
+
+
+def _pdf_flate_streams(count: int, payload_len: int) -> bytes:
+    parts = [b"%PDF-1.4\n"]
+    offsets = []
+    for i in range(1, count + 1):
+        comp = zlib.compress(_xorshift(i, payload_len), 9)
+        offsets.append(sum(len(p) for p in parts))
+        parts.append(
+            f"{i} 0 obj\n<< /Filter /FlateDecode /Length {len(comp)} >>\nstream\n".encode()
+            + comp
+            + b"\nendstream\nendobj\n"
+        )
+    xref_at = sum(len(p) for p in parts)
+    xref = [f"xref\n0 {count + 1}\n", "0000000000 65535 f \n"]
+    for off in offsets:
+        xref.append(f"{off:010d} 00000 n \n")
+    parts.append("".join(xref).encode())
+    parts.append(
+        f"trailer\n<< /Size {count + 1} >>\nstartxref\n{xref_at}\n%%EOF\n".encode()
+    )
+    return b"".join(parts)
+
+
+def _pdf_of_length(n: int) -> bytes:
+    core = b"%PDF-1.4\n1 0 obj\n<< >>\nendobj\ntrailer\n<< >>\nstartxref\n0\n%%EOF\n"
+    assert n >= len(core)
+    pad = n - len(core)
+    return core + b"%" + (b"A" * (pad - 1))
+
+
+def _unredact_pdf(path: Path, *, timeout: float, recover: bool = False) -> dict:
+    script = f"""
+import {{ readFileSync }} from "node:fs";
+import {{ unredactFromB64, recoverFromB64, pdfHistoryOverBudget, MAX_PDF_HISTORY_BYTES, PDF_HISTORY_WRAPPER_SLACK, PDF_HISTORY_TOO_BIG, REFUSE_HISTORY, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_INFLATE_BYTES }} from {json.dumps(str(OVERLAY))};
+if (MAX_PDF_HISTORY_BYTES !== 2097152) throw new Error("budget " + MAX_PDF_HISTORY_BYTES);
+if (PDF_HISTORY_WRAPPER_SLACK !== 65536) throw new Error("slack " + PDF_HISTORY_WRAPPER_SLACK);
+if (MAX_IMAGE_PIXELS !== 2000000 || MAX_IMAGE_SIDE !== 16384 || MAX_INFLATE_BYTES !== 16777216) {{
+  throw new Error("caps moved");
+}}
+const u8 = new Uint8Array(readFileSync(process.argv[1]));
+const budget = pdfHistoryOverBudget(u8);
+const b64 = Buffer.from(u8).toString("base64");
+const out = await unredactFromB64(b64, {{ op: "locate" }});
+let recovered = {{ refuse_code: "", note: "" }};
+if ({"true" if recover else "false"}) {{
+  recovered = await recoverFromB64(b64, {{ op: "locate", filename: "page.pdf" }});
+}}
+const hwm = readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0];
+process.stdout.write(JSON.stringify({{
+  budget,
+  error: out.error || "",
+  refuse: out.refuse_code || "",
+  objects: out.pdf_object_count || 0,
+  recover: recovered.refuse_code || "",
+  recover_note: recovered.note || "",
+  b64: b64.length,
+  hwm: Number(hwm),
+  message: PDF_HISTORY_TOO_BIG,
+  code: REFUSE_HISTORY,
+}}));
+"""
+    node = shutil.which("node")
+    assert node
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", script, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_pdf_history_aggregate_budget_boundary(tmp_path: Path) -> None:
+    """Stream-payload sum at the cap is parsed. One more byte is refused.
+
+    Replacing > with >= refuses the exact sum. Removing the sum check parses
+    the over-budget file. The 16 MiB inflate cap and the pixel caps stay put.
+    """
+    cap = 2 * 1024 * 1024
+    slack = 64 * 1024
+    exact = tmp_path / "exact.pdf"
+    exact.write_bytes(_pdf_with_payload(b"\x01" * cap))
+    over = tmp_path / "over.pdf"
+    over.write_bytes(_pdf_with_payload(b"\x01" * (cap + 1)))
+    wide = tmp_path / "wide.pdf"
+    wide.write_bytes(_pdf_of_length(cap + slack))
+    wider = tmp_path / "wider.pdf"
+    wider.write_bytes(_pdf_of_length(cap + slack + 1))
+    bomb = tmp_path / "bomb.pdf"
+    bomb.write_bytes(_pdf_with_payload(b"\x01" * (8 * 1024 * 1024)))
+
+    got = _unredact_pdf(exact, timeout=60)
+    assert got["budget"]["over"] is False
+    assert got["budget"]["total"] == cap
+    assert got["budget"]["reason"] == ""
+    assert got["error"] == ""
+    assert got["refuse"] == ""
+    assert got["objects"] >= 1
+    assert got["hwm"] < 128 * 1024
+
+    refused = _unredact_pdf(over, timeout=30, recover=True)
+    assert refused["budget"]["over"] is True
+    assert refused["budget"]["reason"] == "stream-sum"
+    assert refused["budget"]["total"] == cap + 1
+    assert refused["error"] == refused["message"]
+    assert refused["message"] == "That PDF history is too big to open safely."
+    assert refused["refuse"] == "SL-UNREDACT-LIMIT"
+    assert refused["code"] == "SL-UNREDACT-LIMIT"
+    assert refused["recover"] == "SL-RECOVER-LIMIT"
+    assert refused["recover_note"] == refused["message"]
+    assert "picture" not in refused["error"]
+
+    fit = _unredact_pdf(wide, timeout=60)
+    assert fit["budget"]["over"] is False
+    assert fit["budget"]["reason"] == ""
+    assert fit["error"] == ""
+    assert fit["hwm"] < 128 * 1024
+
+    length_refused = _unredact_pdf(wider, timeout=30, recover=True)
+    assert length_refused["budget"]["over"] is True
+    assert length_refused["budget"]["reason"] == "pdf-length"
+    assert length_refused["refuse"] == "SL-UNREDACT-LIMIT"
+    assert length_refused["hwm"] < 110 * 1024
+
+    huge = _unredact_pdf(bomb, timeout=30, recover=True)
+    assert huge["budget"]["over"] is True
+    assert huge["refuse"] == "SL-UNREDACT-LIMIT"
+    # A parsed 4 MiB stream measured about 138 MB. Refusal must stay under that.
+    assert huge["hwm"] < 120 * 1024
+
+
+def test_many_flate_streams_stay_inside_isolate(tmp_path: Path) -> None:
+    """60 and 90 incompressible Flate streams under the route's base64 cap.
+
+    These are the shapes that peaked near 162 MB and 211 MB before the
+    aggregate bound and the Latin-1 copy fix. Accepted input stays under
+    the 128 MB isolate.
+    """
+    peaks = {}
+    for count in (60, 90):
+        raw = _pdf_flate_streams(count, 16280)
+        path = tmp_path / f"n{count}.pdf"
+        path.write_bytes(raw)
+        b64_len = len(base64.b64encode(raw))
+        assert b64_len < 2_000_000
+        got = _unredact_pdf(path, timeout=60)
+        assert got["budget"]["over"] is False
+        assert got["budget"]["count"] == count
+        assert got["budget"]["total"] <= 2 * 1024 * 1024
+        assert got["error"] == ""
+        assert got["objects"] == count
+        assert got["hwm"] < 128 * 1024
+        peaks[count] = got["hwm"]
+    assert peaks[90] > peaks[60]

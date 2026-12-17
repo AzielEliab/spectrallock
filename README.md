@@ -281,6 +281,8 @@ flutter run
 - Catalog: https://aziel-runtime.vibelock.workers.dev/ (MCP tools `spectrallock_modes`, `spectrallock_overlay`; catalog `mesh_*` + FragGate `slug=mesh`)
 - Corpus OCR: https://www.azielcorpuslibrary.net/ocr
 
+2026-12-17: The hosted pixel budget is 2,000,000 pixels, and each side is at most 16,384. A photograph of about 12 megapixels is refused before decode. Hosted PDF history refuses `SL-UNREDACT-LIMIT` when stream payloads sum to more than 2 MiB, before those bytes are copied. The per-stream inflate cap stays 16 MiB. Local Python memory figures are samples; peak RSS depends on pixel content and on the machine.
+
 Isolated counter: Worker `spectrallock-download-tracker`, project `spectrallock`,
 KV `SPECTRALLOCK_DOWNLOADS`. `totalKey` `spectrallock|__total__`. `/download`
 serves gzip from Worker assets (`private, no-store`). No 302 to GitHub.
