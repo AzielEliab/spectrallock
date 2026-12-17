@@ -51,11 +51,20 @@ export const PDF_HISTORY_TOO_BIG = "That PDF history is too big to open safely."
 // (1,500,000 decoded bytes). The 2 MiB cap above is the parser ceiling for a
 // buffer passed in directly. A main upload hits the character cap first.
 export const MAX_HOSTED_B64_CHARS = 2_000_000;
-// Many small objects, not stream bytes, were the remaining isolate blow-up.
-// 6,000 text objects stayed near 108 MB through POST /v1/unredact.
-// 8,000 reached about 125 MB. One more object than this cap is refused
-// before the per-object lists are built.
-export const MAX_PDF_OBJECTS = 6000;
+// 2026-12-17 correction: 6,000 small objects peaked about 154–158 MB on the
+// unredact routes, over the isolate. The earlier "near 108 MB" figure was a
+// different, lighter shape. The accepted object boundary is 4,000.
+export const MAX_PDF_OBJECTS = 4000;
+// /Type /Page is heavier than an empty object. 3,000 pages that name /Contents
+// stayed near 111 MB on POST /v1/unredact. 4,000 reached about 137 MB.
+export const MAX_PDF_PAGES = 3000;
+// One stream keyword per object is the usual case. 4,000 one-byte streams
+// stayed under the isolate. 5,248 small streams were over it.
+export const MAX_PDF_STREAMS = 4000;
+// Each %%EOF / classic xref is one incremental revision. 80 revisions stayed
+// near 107 MB on POST /v1/unredact. 100 reached about 118 MB. 200 are refused
+// before the revision graph is built, which also bounds the response.
+export const MAX_PDF_REVISIONS = 80;
 export const LIVE = ["zero", "tazel", "vyrn", "uv", "rosetta", "zen", "chaos", "balance", "candle", "indent", "lemon"];
 export const TARGET_IDS = ["ink", "page"];
 
@@ -1300,19 +1309,187 @@ export function countPdfObjects(u8) {
   return count;
 }
 
+function isWordByte(b) {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b === 95;
+}
+
+function findAsciiBefore(u8, needle, from, end) {
+  const n = needle.length;
+  const last = Math.min(end, u8.length) - n;
+  for (let i = from; i <= last; i++) {
+    let ok = true;
+    for (let j = 0; j < n; j++) {
+      if (u8[i + j] !== needle.charCodeAt(j)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+function countMarker(u8, ascii) {
+  let count = 0;
+  let from = 0;
+  while (from < u8.length) {
+    const at = findAscii(u8, ascii, from);
+    if (at < 0) break;
+    count += 1;
+    from = at + ascii.length;
+  }
+  return count;
+}
+
+function countClassicXrefs(u8) {
+  let count = 0;
+  let from = 0;
+  while (from < u8.length) {
+    const at = findAscii(u8, "xref", from);
+    if (at < 0) break;
+    const start = at >= 5
+      && u8[at - 5] === 115 && u8[at - 4] === 116 && u8[at - 3] === 97
+      && u8[at - 2] === 114 && u8[at - 1] === 116;
+    if (!start) count += 1;
+    from = at + 4;
+  }
+  return count;
+}
+
+function bodyHasType(u8, start, end, name) {
+  let from = start;
+  while (from < end) {
+    const at = findAsciiBefore(u8, "/Type", from, end);
+    if (at < 0) return false;
+    let p = at + 5;
+    while (p < end && isJsSpaceByte(u8[p])) p += 1;
+    if (p < end && u8[p] === 47) {
+      const nameAt = p + 1;
+      let ok = nameAt + name.length <= end;
+      for (let j = 0; ok && j < name.length; j++) ok = u8[nameAt + j] === name.charCodeAt(j);
+      if (ok && !isWordByte(u8[nameAt + name.length] || 0)) return true;
+    }
+    from = at + 5;
+  }
+  return false;
+}
+
+function firstStreamAt(u8, start, end) {
+  let from = start;
+  while (from < end) {
+    const at = findAsciiBefore(u8, "stream", from, end);
+    if (at < 0) return -1;
+    const endWord = at >= 3 && u8[at - 3] === 101 && u8[at - 2] === 110 && u8[at - 1] === 100;
+    if (!endWord) return at;
+    from = at + 6;
+  }
+  return -1;
+}
+
+function readDictN(u8, start, end) {
+  let from = start;
+  while (from < end) {
+    const at = findAsciiBefore(u8, "/N", from, end);
+    if (at < 0) return 0;
+    const after = at + 2;
+    if (isWordByte(u8[after] || 0)) {
+      from = after;
+      continue;
+    }
+    let p = after;
+    while (p < end && isJsSpaceByte(u8[p])) p += 1;
+    let n = 0;
+    let digits = 0;
+    while (p < end && u8[p] >= 48 && u8[p] <= 57) {
+      n = n * 10 + (u8[p] - 48);
+      digits += 1;
+      p += 1;
+      if (digits > 9) break;
+    }
+    if (digits) return n;
+    from = at + 2;
+  }
+  return 0;
+}
+
+export function pdfHistoryShape(u8) {
+  const revisions = Math.max(countMarker(u8, "%%EOF"), countClassicXrefs(u8));
+  const shape = { objects: 0, pages: 0, streams: 0, members: 0, revisions, over: "" };
+  if (revisions > MAX_PDF_REVISIONS) {
+    shape.over = "revision-count";
+    return shape;
+  }
+  const n = u8.length;
+  for (let i = 2; i < n; i++) {
+    if (u8[i - 2] !== 111 || u8[i - 1] !== 98 || u8[i] !== 106) continue;
+    if (i < 3 || !isJsSpaceByte(u8[i - 3])) continue;
+    let p = i - 3;
+    while (p >= 0 && isJsSpaceByte(u8[p])) p -= 1;
+    const genEnd = p;
+    while (p >= 0 && u8[p] >= 48 && u8[p] <= 57) p -= 1;
+    if (p === genEnd) continue;
+    if (p < 0 || !isJsSpaceByte(u8[p])) continue;
+    while (p >= 0 && isJsSpaceByte(u8[p])) p -= 1;
+    const idEnd = p;
+    while (p >= 0 && u8[p] >= 48 && u8[p] <= 57) p -= 1;
+    if (p === idEnd) continue;
+    if (p >= 0 && u8[p] >= 48 && u8[p] <= 57) continue;
+    const bodyStart = i + 1;
+    const endRel = findAscii(u8, "endobj", bodyStart);
+    const bodyEnd = endRel < 0 ? n : endRel;
+    const streamAt = firstStreamAt(u8, bodyStart, bodyEnd);
+    if (streamAt >= 0) shape.streams += 1;
+    if (bodyHasType(u8, bodyStart, bodyEnd, "Page")) shape.pages += 1;
+    if (streamAt >= 0 && bodyHasType(u8, bodyStart, streamAt, "ObjStm")) {
+      shape.members += readDictN(u8, bodyStart, streamAt);
+    }
+    shape.objects += 1;
+    if (shape.objects > MAX_PDF_OBJECTS) {
+      shape.over = "object-count";
+      return shape;
+    }
+    if (shape.pages > MAX_PDF_PAGES) {
+      shape.over = "page-count";
+      return shape;
+    }
+    if (shape.streams > MAX_PDF_STREAMS) {
+      shape.over = "stream-count";
+      return shape;
+    }
+    if (shape.objects + shape.members > MAX_PDF_OBJECTS) {
+      shape.over = "objstm";
+      return shape;
+    }
+    i += 2;
+  }
+  return shape;
+}
+
 export function pdfHistoryOverBudget(u8) {
   if (!u8 || u8.length > MAX_PDF_HISTORY_BYTES + PDF_HISTORY_WRAPPER_SLACK) {
-    return { over: true, total: 0, count: 0, objects: 0, reason: "pdf-length" };
+    return { over: true, total: 0, count: 0, objects: 0, pages: 0, streams: 0, members: 0, revisions: 0, reason: "pdf-length" };
   }
-  const objects = countPdfObjects(u8);
-  if (objects > MAX_PDF_OBJECTS) {
-    return { over: true, total: 0, count: 0, objects, reason: "object-count" };
+  const shape = pdfHistoryShape(u8);
+  if (shape.over) {
+    return {
+      over: true, total: 0, count: 0,
+      objects: shape.objects, pages: shape.pages, streams: shape.streams,
+      members: shape.members, revisions: shape.revisions, reason: shape.over,
+    };
   }
   const streams = pdfHistoryStreamBytes(u8);
   if (streams.over || streams.total > MAX_PDF_HISTORY_BYTES) {
-    return { over: true, total: streams.total, count: streams.count, objects, reason: "stream-sum" };
+    return {
+      over: true, total: streams.total, count: streams.count,
+      objects: shape.objects, pages: shape.pages, streams: shape.streams,
+      members: shape.members, revisions: shape.revisions, reason: "stream-sum",
+    };
   }
-  return { over: false, total: streams.total, count: streams.count, objects, reason: "" };
+  return {
+    over: false, total: streams.total, count: streams.count,
+    objects: shape.objects, pages: shape.pages, streams: shape.streams,
+    members: shape.members, revisions: shape.revisions, reason: "",
+  };
 }
 
 export function locatePdfBytes(u8) {
@@ -2846,8 +3023,16 @@ function zipNamesJs(u8) {
   return names;
 }
 
+function hostedTwinB64(extras) {
+  if (!extras) return "";
+  if (typeof extras.twin_b64 === "string") return extras.twin_b64;
+  if (typeof extras.twin === "string") return extras.twin;
+  return "";
+}
+
 export async function recoverFromB64(b64, extras = {}) {
-  if (typeof extras.twin_b64 === "string" && extras.twin_b64.length > MAX_HOSTED_B64_CHARS) {
+  const twinEarly = hostedTwinB64(extras);
+  if (twinEarly.length > MAX_HOSTED_B64_CHARS) {
     return {
       error: "payload too large for hosted preview",
       refuse_code: "SL-RECOVER-LIMIT",
@@ -2954,7 +3139,8 @@ export async function recoverFromB64(b64, extras = {}) {
   for (const rec of env.recovered) rec.preview = suppressSecretJs(rec.preview || "");
   env.secret_material_present = !!env.secret_material_present || env.secrets.length > 0;
   env.recovered_count = env.recovered.length;
-  if (typeof extras.twin_b64 === "string" && extras.twin_b64.length > MAX_HOSTED_B64_CHARS) {
+  const twinRaw = hostedTwinB64(extras);
+  if (twinRaw.length > MAX_HOSTED_B64_CHARS) {
     env.error = "payload too large for hosted preview";
     env.refuse_code = "SL-RECOVER-LIMIT";
     env.refused.push({ code: "SL-RECOVER-LIMIT", note: "payload too large for hosted preview", invented: false });
@@ -2962,9 +3148,9 @@ export async function recoverFromB64(b64, extras = {}) {
     env.stop = true;
     return env;
   }
-  if (extras.twin_b64) {
+  if (twinRaw) {
     try {
-      const twin = await recoverFromB64(extras.twin_b64, { op: "locate", filename: "twin" });
+      const twin = await recoverFromB64(twinRaw, { op: "locate", filename: "twin" });
       env.cross_compare = { only_in_first: [], only_in_second: [], invented: false, note: "Hosted compare cites present bytes only." };
       env.twin_type = twin.type;
     } catch {

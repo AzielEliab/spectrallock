@@ -285,6 +285,8 @@ flutter run
 
 2026-12-17 correction: a hosted POST accepts at most 2,000,000 base64 characters (1,500,000 decoded bytes). That character cap is what a main upload hits; the 2 MiB parser ceiling applies when a larger buffer is passed in directly. `twin_b64` uses the same character cap before decode. PDF history also refuses above 6,000 objects. `/v1/recover` answers that limit with HTTP 413.
 
+2026-12-17 correction: 6,000 small objects exceeded the isolate, so the accepted history boundary is 4,000 objects, 4,000 streams, 3,000 `/Type /Page` objects, and 80 incremental revisions. ObjStm `/N` members count toward the object budget. Chunked uploads are counted while they are read and refused once the body passes 4,008,192 bytes.
+
 Isolated counter: Worker `spectrallock-download-tracker`, project `spectrallock`,
 KV `SPECTRALLOCK_DOWNLOADS`. `totalKey` `spectrallock|__total__`. `/download`
 serves gzip from Worker assets (`private, no-store`). No 302 to GitHub.

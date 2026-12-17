@@ -633,11 +633,11 @@ def _pad_objects(count: int, target: int) -> bytes:
 def test_object_count_twin_and_stream_delimiters(tmp_path: Path) -> None:
     """Object count and twin_b64 are bounded before the copies that blow the isolate.
 
-    6,000 text objects is still parsed. One more object is refused. A
+    4,000 text objects is still parsed. One more object is refused. A
     1,500,000-byte PDF of many small objects is refused on the route.
     twin_b64 over 2,000,000 characters is refused before decode.
     """
-    cap = 6000
+    cap = 4000
     exact = tmp_path / "obj-exact.pdf"
     exact.write_bytes(_text_objects(cap))
     over = tmp_path / "obj-over.pdf"
@@ -653,7 +653,7 @@ import {{
   unredactFromB64, recoverFromB64,
   MAX_PDF_OBJECTS, MAX_HOSTED_B64_CHARS, MAX_PDF_HISTORY_BYTES,
 }} from {json.dumps(str(OVERLAY))};
-if (MAX_PDF_OBJECTS !== 6000) throw new Error("objects " + MAX_PDF_OBJECTS);
+if (MAX_PDF_OBJECTS !== 4000) throw new Error("objects " + MAX_PDF_OBJECTS);
 if (MAX_HOSTED_B64_CHARS !== 2000000) throw new Error("b64 cap " + MAX_HOSTED_B64_CHARS);
 if (MAX_PDF_HISTORY_BYTES !== 2097152) throw new Error("bytes " + MAX_PDF_HISTORY_BYTES);
 
@@ -674,8 +674,8 @@ if (lf.total !== 4 || cr.total !== 4 || sp.total !== 4) {{
 const exactU8 = load(process.argv[1]);
 const overU8 = load(process.argv[2]);
 const manyU8 = load(process.argv[3]);
-if (countPdfObjects(exactU8) !== 6000) throw new Error("exact count " + countPdfObjects(exactU8));
-if (countPdfObjects(overU8) !== 6001) throw new Error("over count " + countPdfObjects(overU8));
+if (countPdfObjects(exactU8) !== 4000) throw new Error("exact count " + countPdfObjects(exactU8));
+if (countPdfObjects(overU8) !== 4001) throw new Error("over count " + countPdfObjects(overU8));
 const exactBudget = pdfHistoryOverBudget(exactU8);
 const overBudget = pdfHistoryOverBudget(overU8);
 const manyBudget = pdfHistoryOverBudget(manyU8);
@@ -798,3 +798,276 @@ process.stdout.write(JSON.stringify({{ status: res.status, hwm: hwm(), error: JS
     assert eight_got["status"] == 413
     assert eight_got["error"] == "payload too large for hosted preview"
     assert eight_got["hwm"] < 128 * 1024
+
+
+def _page_objects(count: int) -> bytes:
+    parts = [b"%PDF-1.4\n"]
+    body = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 1 0 R >>"
+    for i in range(1, count + 1):
+        parts.append(f"{i} 0 obj\n{body}\nendobj\n".encode())
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def _small_streams(count: int) -> bytes:
+    parts = [b"%PDF-1.4\n"]
+    for i in range(1, count + 1):
+        parts.append(f"{i} 0 obj\n<< /Length 1 >>\nstream\n.\nendstream\nendobj\n".encode())
+    parts.append(b"trailer\n<<>>\nstartxref\n0\n%%EOF\n")
+    return b"".join(parts)
+
+
+def _incremental(revs: int) -> bytes:
+    blobs = [b"%PDF-1.4\n"]
+    objects: dict[int, int] = {}
+
+    def emit(num: int, body: str) -> None:
+        objects[num] = sum(len(part) for part in blobs)
+        blobs.append(f"{num} 0 obj\n{body}\nendobj\n".encode())
+
+    def xref(prev: int | None = None) -> int:
+        at = sum(len(part) for part in blobs)
+        max_id = max(objects)
+        lines = [f"xref\n0 {max_id + 1}\n", "0000000000 65535 f \n"]
+        for i in range(1, max_id + 1):
+            lines.append(f"{objects.get(i, 0):010d} 00000 n \n")
+        tail = f"trailer\n<< /Size {max_id + 1} /Root 1 0 R"
+        if prev is not None:
+            tail += f" /Prev {prev}"
+        tail += " >>\n"
+        blobs.append("".join(lines).encode())
+        blobs.append(tail.encode())
+        blobs.append(f"startxref\n{at}\n%%EOF\n".encode())
+        return at
+
+    emit(1, "<< /Type /Catalog /Pages 2 0 R >>")
+    emit(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    emit(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>")
+    emit(4, "<< /Length 8 >>\nstream\nBT (v0) Tj ET\nendstream")
+    prev = xref()
+    for rev in range(1, revs):
+        text = f"BT (rev {rev}) Tj ET"
+        emit(4, f"<< /Length {len(text)} >>\nstream\n{text}\nendstream")
+        emit(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>")
+        prev = xref(prev)
+    return b"".join(blobs)
+
+
+def _objstm(members: int) -> bytes:
+    bodies = []
+    header = []
+    offset = 0
+    member = b"<<"
+    for i in range(1, members + 1):
+        header.append(f"{i} {offset}")
+        bodies.append(member)
+        offset += len(member)
+    head = (" ".join(header) + " ").encode()
+    stream = head + b"".join(bodies)
+    obj = (
+        f"1 0 obj\n<< /Type /ObjStm /N {members} /First {len(head)} >>\nstream\n".encode()
+        + stream
+        + b"\nendstream\nendobj\n"
+    )
+    return b"%PDF-1.4\n" + obj + b"trailer\n<<>>\nstartxref\n0\n%%EOF\n"
+
+
+def test_page_revision_objstm_and_chunked_body(tmp_path: Path) -> None:
+    """Heavy pages, revisions, ObjStm members, and chunked bodies stay in budget.
+
+    3,000 /Type /Page objects are still opened. 4,000 are refused. 80
+    revisions are still opened. 200 are refused before the graph is built.
+    An uncompressed ObjStm's /N members count toward the object budget.
+    A chunked body stops once it passes the byte cap, and a declared
+    Content-Length over that cap is refused before the stream is read.
+    """
+    pages_ok = tmp_path / "pages-3000.pdf"
+    pages_ok.write_bytes(_page_objects(3000))
+    pages_over = tmp_path / "pages-4000.pdf"
+    pages_over.write_bytes(_page_objects(4000))
+    rev_ok = tmp_path / "rev-80.pdf"
+    rev_ok.write_bytes(_incremental(80))
+    rev_over = tmp_path / "rev-200.pdf"
+    rev_over.write_bytes(_incremental(200))
+    streams = tmp_path / "streams-5248.pdf"
+    streams.write_bytes(_small_streams(5248))
+    objstm = tmp_path / "objstm-20000.pdf"
+    objstm.write_bytes(_objstm(20000))
+    index = ROOT / "workers" / "download-tracker" / "src" / "index.js"
+    node = shutil.which("node")
+    assert node
+
+    def run_case(mode: str, path: Path) -> dict:
+        case = f"""
+import {{ readFileSync }} from "node:fs";
+import worker from {json.dumps(str(index))};
+import {{ pdfHistoryOverBudget, recoverFromB64 }} from {json.dumps(str(OVERLAY))};
+function hwm() {{
+  return Number(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+}}
+const bytes = new Uint8Array(readFileSync(process.argv[1]));
+const budget = pdfHistoryOverBudget(bytes);
+const mode = process.argv[2];
+let status = 0;
+let refuse = "";
+let limitation = false;
+let stop = false;
+if (mode === "budget") {{
+  process.stdout.write(JSON.stringify({{ budget, hwm: hwm() }}));
+}} else if (mode === "twin") {{
+  const tiny = Buffer.from("%PDF-1.4\\n1 0 obj\\n<<>>\\nendobj\\n%%EOF\\n").toString("base64");
+  const res = await worker.fetch(new Request("https://spectrallock.test/v1/unredact", {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+    body: JSON.stringify({{ b64: tiny, twin_b64: "A".repeat(2000001), op: "locate" }}),
+  }}), {{}});
+  const data = JSON.parse(await res.text());
+  const direct = await recoverFromB64(tiny, {{ op: "locate", filename: "a.pdf", twin: "A".repeat(2000001) }});
+  process.stdout.write(JSON.stringify({{
+    status: res.status,
+    limitation: typeof data.limitation === "string",
+    stop: !!data.stop,
+    directError: direct.error || "",
+    directRefuse: direct.refuse_code || "",
+    hwm: hwm(),
+  }}));
+}} else {{
+  const b64 = Buffer.from(bytes).toString("base64");
+  const res = await worker.fetch(new Request("https://spectrallock.test" + mode, {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+    body: JSON.stringify({{ b64, op: "locate", filename: "page.pdf" }}),
+  }}), {{}});
+  const data = JSON.parse(await res.text());
+  process.stdout.write(JSON.stringify({{
+    budget, status: res.status, refuse: data.refuse_code || "", hwm: hwm(),
+  }}));
+}}
+"""
+        proc = subprocess.run(
+            [node, "--no-warnings", "--input-type=module", "-e", case, str(path), mode],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    page_un = run_case("/v1/unredact", pages_ok)
+    page_rec = run_case("/v1/recover", pages_ok)
+    page_no = run_case("/v1/unredact", pages_over)
+    rev_un = run_case("/v1/unredact", rev_ok)
+    rev_lift = run_case("/v1/lift", rev_ok)
+    rev_loc = run_case("/v1/redact-locate", rev_ok)
+    rev_no = run_case("/v1/unredact", rev_over)
+    stream_no = run_case("/v1/unredact", streams)
+    stm_no = run_case("/v1/unredact", objstm)
+    twin = run_case("twin", pages_ok)
+    assert page_un["budget"]["over"] is False
+    assert page_un["budget"]["pages"] == 3000
+    assert page_un["status"] == 200
+    assert page_un["hwm"] < 128 * 1024
+    assert page_rec["status"] == 200
+    assert page_rec["hwm"] < 128 * 1024
+    assert page_no["budget"]["reason"] == "page-count"
+    assert page_no["status"] == 413
+    assert page_no["hwm"] < 128 * 1024
+    assert rev_un["budget"]["revisions"] == 80
+    assert rev_un["status"] == 200
+    assert rev_un["hwm"] < 128 * 1024
+    assert rev_lift["status"] == 200
+    assert rev_lift["hwm"] < 128 * 1024
+    assert rev_loc["status"] == 200
+    assert rev_loc["hwm"] < 128 * 1024
+    assert rev_no["budget"]["reason"] == "revision-count"
+    assert rev_no["status"] == 413
+    assert rev_no["hwm"] < 128 * 1024
+    assert stream_no["budget"]["reason"] in {"stream-count", "object-count"}
+    assert stream_no["status"] == 413
+    assert stream_no["hwm"] < 128 * 1024
+    assert stm_no["budget"]["reason"] == "objstm"
+    assert stm_no["budget"]["members"] == 20000
+    assert stm_no["status"] == 413
+    assert stm_no["hwm"] < 128 * 1024
+    assert twin["status"] == 413
+    assert twin["limitation"] is True
+    assert twin["stop"] is False
+    assert twin["directError"] == "payload too large for hosted preview"
+    assert twin["directRefuse"] == "SL-RECOVER-LIMIT"
+
+    chunk_script = f"""
+import worker from {json.dumps(str(index))};
+let pulls = 0;
+const chunk = new Uint8Array(1024 * 1024);
+const stream = new ReadableStream({{
+  pull(controller) {{
+    pulls += 1;
+    if (pulls > 40) {{ controller.close(); return; }}
+    controller.enqueue(chunk);
+  }},
+}});
+const res = await worker.fetch(new Request("https://spectrallock.test/v1/unredact", {{
+  method: "POST",
+  headers: {{ "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" }},
+  body: stream,
+  duplex: "half",
+}}), {{}});
+const text = await res.text();
+const data = JSON.parse(text);
+const hwm = Number((await import("node:fs")).readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1].split("\\n")[0].trim().split(/\\s+/)[0]);
+if (pulls > 8) throw new Error("read the whole chunked body: " + pulls);
+if (res.status !== 413) throw new Error("status " + res.status + " " + text.slice(0, 120));
+if (!data.limitation) throw new Error("missing limitation");
+process.stdout.write(JSON.stringify({{ pulls, status: res.status, hwm }}));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", chunk_script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    chunked = json.loads(proc.stdout)
+    assert chunked["status"] == 413
+    assert chunked["pulls"] <= 8
+    assert chunked["hwm"] < 128 * 1024
+
+    length_script = f"""
+import worker from {json.dumps(str(index))};
+let pulls = 0;
+const chunk = new Uint8Array(1024 * 1024);
+const stream = new ReadableStream({{
+  pull(controller) {{
+    pulls += 1;
+    if (pulls > 20) {{ controller.close(); return; }}
+    controller.enqueue(chunk);
+  }},
+}});
+const res = await worker.fetch(new Request("https://spectrallock.test/v1/recover", {{
+  method: "POST",
+  headers: {{
+    "Content-Type": "application/json",
+    "Content-Length": "50000000",
+    "User-Agent": "Mozilla/5.0",
+  }},
+  body: stream,
+  duplex: "half",
+}}), {{}});
+const text = await res.text();
+if (pulls > 1) throw new Error("content-length check read the body: " + pulls);
+if (res.status !== 413) throw new Error("status " + res.status + " " + text.slice(0, 160));
+process.stdout.write(JSON.stringify({{ pulls, status: res.status }}));
+"""
+    proc = subprocess.run(
+        [node, "--no-warnings", "--input-type=module", "-e", length_script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    declared = json.loads(proc.stdout)
+    assert declared["pulls"] <= 1
+    assert declared["status"] == 413
